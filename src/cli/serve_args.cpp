@@ -137,6 +137,10 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 64)",
                        &f.max_queue);
     ap.flag("--zdr", "zero data retention: disable request logging and KV disk cache", &f.zdr);
+    ap.flag("--cowork-shell",
+            "Cowork agent: allow shell commands via POST /v1/cowork/exec (loopback only, token "
+            "injected in the web UI)",
+            &f.cowork_shell);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);

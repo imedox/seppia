@@ -12,20 +12,33 @@
 #include "serve/telemetry.h"
 #include "serve/trace.h"
 #include "serve/web_ui.h"
+#include "tools/desktop_input.h"
 
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace seppia::serve {
 namespace {
@@ -50,7 +63,9 @@ bool is_mode_b_public_path(std::string_view path) noexcept {
             path != "/v1/models/unload") ||
            path == "/v1/chat/completions" || path == "/v1/completions" ||
            path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-           path == "/v1/responses";
+           path == "/v1/responses" || path == "/v1/cowork/exec" ||
+           path == "/v1/cowork/input" || path == "/v1/cowork/input/state" ||
+           path == "/v1/cowork/screen";
 }
 
 bool is_mode_a_public_path(std::string_view path) noexcept {
@@ -195,6 +210,10 @@ struct Server::Impl {
     const int configured_admin_port;
     const bool has_admin_listener;
     const bool zdr;
+    const bool cowork_shell;
+    const std::string cowork_token;
+    std::atomic<bool> cowork_input_enabled{false};
+    std::mutex cowork_input_mu;
     const bool lazy_models;
     const int stats_interval_ms;
     const AsyncServerOptions http_opts;
@@ -223,6 +242,8 @@ struct Server::Impl {
           configured_admin_port(options.admin_port),
           has_admin_listener(options.admin_port > 0 || options.separate_admin_listener),
           zdr(options.zdr),
+          cowork_shell(options.cowork_shell && !options.cowork_token.empty()),
+          cowork_token(options.cowork_token),
           lazy_models(options.lazy_models),
           stats_interval_ms(options.stats_history_interval_ms),
           http_opts(options.http),
@@ -338,7 +359,8 @@ struct Server::Impl {
                req.path == "/index.html" || req.path == "/hud" || req.path == "/admin" ||
                req.path == "/v1/stats" || req.path == "/v1/stats/history" ||
                req.path == "/v1/logs" || req.path == "/admin/requests" ||
-               req.path == "/admin/limits";
+               req.path == "/admin/limits" || req.path == "/v1/cowork/input/state" ||
+               req.path == "/v1/cowork/screen";
     }
 
     std::vector<std::pair<std::string, std::string>> base_headers(
@@ -467,7 +489,8 @@ struct Server::Impl {
     }
 
     HttpResponse serve_html(const HttpRequest& req, std::string_view tmpl, bool read_only,
-                            std::vector<std::pair<std::string, std::string>> hdrs) const {
+                            std::vector<std::pair<std::string, std::string>> hdrs,
+                            bool with_cowork = false) const {
         const std::string_view q_lang = extract_query_param(req.query, "lang");
         const std::string_view matched_query = match_locale(q_lang);
         const std::string_view loc = resolve_locale(q_lang, req.header("Cookie"),
@@ -482,6 +505,14 @@ struct Server::Impl {
                            "seppia_lang=" + std::string(matched_query) + "; Path=/; SameSite=Lax");
         }
         res.body = render_localized_html(tmpl, loc, read_only);
+        if (with_cowork && cowork_shell && !cowork_token.empty()) {
+            std::string boot = "<script>window.__SEPPIA_COWORK__={shell:true,token:\"";
+            boot += cowork_token;
+            boot += "\"};</script>";
+            const std::size_t end = res.body.rfind("</body>");
+            if (end != std::string::npos) res.body.insert(end, boot);
+            else res.body += boot;
+        }
         return res;
     }
 
@@ -545,7 +576,7 @@ struct Server::Impl {
             return res;
         }
         if (p == "/" || p == "/index.html") {
-            return serve_html(req, k_web_ui_html, false, std::move(hdrs));
+            return serve_html(req, k_web_ui_html, false, std::move(hdrs), true);
         }
         if (p == "/hud") {
             return serve_html(req, k_admin_ui_html, !is_admin_listener, std::move(hdrs));
@@ -590,6 +621,77 @@ struct Server::Impl {
                 }
             }
             return make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs));
+        }
+        if (p == "/v1/cowork/input/state") {
+            if (!cowork_shell) {
+                metrics.record_rejection(404, RejectReason::not_found);
+                return make_json_response(
+                    404,
+                    error_body(404, "cowork shell disabled (start seppia with --cowork-shell)"),
+                    std::move(hdrs));
+            }
+            if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
+                metrics.record_rejection(403, RejectReason::forbidden);
+                return make_json_response(403, error_body(403, "cross-origin request blocked"),
+                                          std::move(hdrs));
+            }
+            if (!keys_match(parse::trim_ascii(req.header("X-Cowork-Token")), cowork_token)) {
+                metrics.record_rejection(403, RejectReason::forbidden);
+                return make_json_response(
+                    403, error_body(403, "invalid or missing X-Cowork-Token"), std::move(hdrs));
+            }
+            Json j = Json::object();
+            j["available"] = tools::desktop_input_supported();
+            j["enabled"] = cowork_input_enabled.load(std::memory_order_acquire);
+            return make_json_response(200, j, std::move(hdrs));
+        }
+        if (p == "/v1/cowork/screen") {
+            // Capture de l'ecran PRIMAIRE (celui que pilote l'input) en JPEG : Stream Desktop
+            // ne depend plus du choix d'ecran du navigateur (multi-ecrans).
+            if (!cowork_shell) {
+                metrics.record_rejection(404, RejectReason::not_found);
+                return make_json_response(
+                    404,
+                    error_body(404, "cowork shell disabled (start seppia with --cowork-shell)"),
+                    std::move(hdrs));
+            }
+            if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
+                metrics.record_rejection(403, RejectReason::forbidden);
+                return make_json_response(403, error_body(403, "cross-origin request blocked"),
+                                          std::move(hdrs));
+            }
+            if (!keys_match(parse::trim_ascii(req.header("X-Cowork-Token")), cowork_token)) {
+                metrics.record_rejection(403, RejectReason::forbidden);
+                return make_json_response(
+                    403, error_body(403, "invalid or missing X-Cowork-Token"), std::move(hdrs));
+            }
+            int max_w = 1280, quality = 80;
+            const auto parse_q = [&](std::string_view key, int lo, int hi, int def) {
+                const std::string_view v = extract_query_param(req.query, key);
+                int out = def;
+                if (!v.empty()) {
+                    int parsed = 0;
+                    const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+                    if (ec == std::errc{} && ptr == v.data() + v.size()) out = parsed;
+                }
+                return std::clamp(out, lo, hi);
+            };
+            max_w = parse_q("w", 320, 3840, 1280);
+            quality = parse_q("q", 40, 95, 80);
+            const tools::DesktopCapture cap = tools::desktop_capture_primary(max_w, quality);
+            if (!cap.ok) {
+                metrics.record_rejection(500, RejectReason::internal_error);
+                return make_json_response(500, error_body(500, "screen capture failed: " + cap.error),
+                                          std::move(hdrs));
+            }
+            HttpResponse res;
+            res.status = 200;
+            res.content_type = "image/jpeg";
+            res.headers = std::move(hdrs);
+            res.set_header("Cache-Control", "no-store");
+            res.set_header("X-Seppia-Screen", std::to_string(cap.width) + "x" + std::to_string(cap.height));
+            res.body = cap.jpeg;
+            return res;
         }
         if (is_admin_listener && (p == "/admin/requests" || p == "/admin/limits")) {
             return admin->handle(req, std::move(hdrs));
@@ -676,11 +778,307 @@ struct Server::Impl {
         } else if (p == "/v1/responses") {
             chat.handle_protocol(std::move(req), std::move(handle), ApiProtocol::openai_responses,
                                  std::move(req_id), trace, std::move(hdrs), presented);
+        } else if (p == "/v1/cowork/exec") {
+            handle_cowork_exec(std::move(req), std::move(handle), std::move(hdrs));
+        } else if (p == "/v1/cowork/input/state") {
+            handle_cowork_input_state(std::move(req), std::move(handle), std::move(hdrs));
+        } else if (p == "/v1/cowork/input") {
+            handle_cowork_input(std::move(req), std::move(handle), std::move(hdrs));
         } else {
             metrics.record_rejection(404, RejectReason::not_found);
             handle.send(make_json_response(404, error_body(404, "no route for POST " + req.path),
                                            std::move(hdrs)));
         }
+    }
+
+    struct CoworkShellResult {
+        int code = -1;
+        std::string output;
+    };
+
+    static CoworkShellResult run_cowork_command(const std::string& command) {
+        CoworkShellResult result;
+#ifdef _WIN32
+        // cmd.exe avec stdout/stderr rediriges vers un fichier temporaire (et non un pipe de
+        // _popen) : une app GUI lancee par 'start' herite des handles et garderait un pipe
+        // ouvert, bloquant le shell de l'agent jusqu'a la fermeture de l'app. Avec un fichier
+        // (FILE_FLAG_DELETE_ON_CLOSE : efface quand tous les handles sont fermes), on attend
+        // seulement cmd, puis on relit tout ce qu'il a ecrit (commandes multiples, pipes...).
+        static std::atomic<unsigned long long> tmp_seq{0};
+        const char* tmp_dir = std::getenv("TEMP");
+        std::string tmp = (tmp_dir && *tmp_dir) ? std::string(tmp_dir) : std::string(".");
+        if (tmp.back() != '\\' && tmp.back() != '/') tmp.push_back('\\');
+        tmp += "seppia_cowork_" + std::to_string(GetCurrentProcessId()) + "_" +
+               std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE hout = CreateFileA(tmp.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                                  nullptr);
+        if (hout == INVALID_HANDLE_VALUE) {
+            result.output = "failed to create shell output file";
+            return result;
+        }
+        HANDLE hnul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                  OPEN_EXISTING, 0, nullptr);
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput = (hnul != INVALID_HANDLE_VALUE) ? hnul : hout;
+        si.hStdOutput = hout;
+        si.hStdError = hout;
+        std::string cmdline = "cmd.exe /d /s /c \"" + command + "\"";
+        std::vector<char> cmdbuf(cmdline.begin(), cmdline.end());
+        cmdbuf.push_back('\0');
+        PROCESS_INFORMATION pi{};
+        const BOOL started = CreateProcessA(nullptr, cmdbuf.data(), nullptr, nullptr, TRUE,
+                                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        if (hnul != INVALID_HANDLE_VALUE) CloseHandle(hnul);
+        if (!started) {
+            CloseHandle(hout);
+            result.output = "failed to start shell";
+            return result;
+        }
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 0;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        result.code = static_cast<int>(exit_code);
+        std::string out;
+        SetFilePointer(hout, 0, nullptr, FILE_BEGIN);
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(hout, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            out.append(buf, got);
+            if (out.size() > 262144) out.erase(0, out.size() - 262144);
+        }
+        CloseHandle(hout);
+#else
+        std::string full = command;
+        full += " 2>&1";
+        FILE* pipe = popen(full.c_str(), "r");
+        if (!pipe) {
+            result.output = "failed to start shell";
+            return result;
+        }
+        char buf[4096];
+        std::string out;
+        while (true) {
+            const std::size_t n = std::fread(buf, 1, sizeof(buf), pipe);
+            if (n == 0) break;
+            out.append(buf, n);
+            if (out.size() > 262144) out.erase(0, out.size() - 262144);
+        }
+        const int rc = pclose(pipe);
+        result.code = (rc == -1) ? -1 : (rc >> 8);
+#endif
+        if (out.size() > 20000) {
+            result.output = "...(tronque)...\n" + out.substr(out.size() - 20000);
+        } else {
+            result.output = std::move(out);
+        }
+        return result;
+    }
+
+    void handle_cowork_exec(HttpRequest req, AsyncResponseHandle handle,
+                            std::vector<std::pair<std::string, std::string>> hdrs) {
+        if (!cowork_shell) {
+            metrics.record_rejection(404, RejectReason::not_found);
+            handle.send(make_json_response(
+                404,
+                error_body(404, "cowork shell disabled (start seppia with --cowork-shell)"),
+                std::move(hdrs)));
+            return;
+        }
+        if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
+            metrics.record_rejection(403, RejectReason::forbidden);
+            handle.send(
+                make_json_response(403, error_body(403, "cross-origin request blocked"),
+                                   std::move(hdrs)));
+            return;
+        }
+        if (!keys_match(parse::trim_ascii(req.header("X-Cowork-Token")), cowork_token)) {
+            metrics.record_rejection(403, RejectReason::forbidden);
+            handle.send(make_json_response(
+                403, error_body(403, "invalid or missing X-Cowork-Token"), std::move(hdrs)));
+            return;
+        }
+        std::string command;
+        // Parsing non jetant : le build MSVC n'a pas /EHsc, une exception (JSON invalide) ferait
+        // terminer le serveur au lieu d'etre rattrapee par le catch.
+        {
+            const Json body = Json::parse(req.body, nullptr, false);
+            if (!body.is_discarded() && body.is_object() && body.contains("command") &&
+                body["command"].is_string()) {
+                command = body["command"].get<std::string>();
+            }
+        }
+        if (command.empty() || command.size() > 16384) {
+            metrics.record_rejection(400, RejectReason::bad_request);
+            handle.send(make_json_response(400, error_body(400, "missing string 'command'"),
+                                           std::move(hdrs)));
+            return;
+        }
+        log::info("cowork shell: " + command);
+        auto promise = std::make_shared<std::promise<CoworkShellResult>>();
+        std::future<CoworkShellResult> fut = promise->get_future();
+        std::thread worker([promise, cmd_copy = command]() {
+            try {
+                promise->set_value(run_cowork_command(cmd_copy));
+            } catch (...) {
+                CoworkShellResult r;
+                r.output = "internal error";
+                promise->set_value(std::move(r));
+            }
+        });
+        worker.detach();
+        std::thread responder([fut = std::move(fut), handle = std::move(handle),
+                               hdrs = std::move(hdrs)]() mutable {
+            CoworkShellResult r;
+            if (fut.wait_for(std::chrono::seconds(120)) == std::future_status::ready) {
+                r = fut.get();
+            } else {
+                r.code = -1;
+                r.output = "Timeout 120 s";
+            }
+            Json j = Json::object();
+            j["code"] = r.code;
+            j["output"] = r.output;
+            handle.send(make_json_response(200, j, std::move(hdrs)));
+        });
+        responder.detach();
+    }
+
+    bool cowork_authorized(const HttpRequest& req, AsyncResponseHandle& handle,
+                           std::vector<std::pair<std::string, std::string>>& hdrs) {
+        if (!cowork_shell) {
+            metrics.record_rejection(404, RejectReason::not_found);
+            handle.send(make_json_response(
+                404,
+                error_body(404, "cowork shell disabled (start seppia with --cowork-shell)"),
+                std::move(hdrs)));
+            return false;
+        }
+        if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
+            metrics.record_rejection(403, RejectReason::forbidden);
+            handle.send(make_json_response(403, error_body(403, "cross-origin request blocked"),
+                                           std::move(hdrs)));
+            return false;
+        }
+        if (!keys_match(parse::trim_ascii(req.header("X-Cowork-Token")), cowork_token)) {
+            metrics.record_rejection(403, RejectReason::forbidden);
+            handle.send(make_json_response(
+                403, error_body(403, "invalid or missing X-Cowork-Token"), std::move(hdrs)));
+            return false;
+        }
+        return true;
+    }
+
+    void handle_cowork_input_state(HttpRequest req, AsyncResponseHandle handle,
+                                   std::vector<std::pair<std::string, std::string>> hdrs) {
+        if (!cowork_authorized(req, handle, hdrs)) return;
+        bool enabled = false;
+        bool valid = false;
+        {
+            const Json body = Json::parse(req.body, nullptr, false);
+            if (!body.is_discarded() && body.is_object() && body.contains("enabled") &&
+                body["enabled"].is_boolean()) {
+                enabled = body["enabled"].get<bool>();
+                valid = true;
+            }
+        }
+        if (!valid) {
+            metrics.record_rejection(400, RejectReason::bad_request);
+            handle.send(make_json_response(400, error_body(400, "expected boolean 'enabled'"),
+                                           std::move(hdrs)));
+            return;
+        }
+        if (enabled && !tools::desktop_input_supported()) {
+            metrics.record_rejection(400, RejectReason::bad_request);
+            handle.send(make_json_response(
+                400, error_body(400, "desktop input unsupported on this platform"),
+                std::move(hdrs)));
+            return;
+        }
+        cowork_input_enabled.store(enabled, std::memory_order_release);
+        tools::desktop_input_set_active(enabled);
+        log::info(enabled ? "cowork desktop input: ON (virtual agent cursor overlay + keyboard)"
+                          : "cowork desktop input: OFF");
+        Json j = Json::object();
+        j["available"] = tools::desktop_input_supported();
+        j["enabled"] = cowork_input_enabled.load(std::memory_order_acquire);
+        handle.send(make_json_response(200, j, std::move(hdrs)));
+    }
+
+    void handle_cowork_input(HttpRequest req, AsyncResponseHandle handle,
+                             std::vector<std::pair<std::string, std::string>> hdrs) {
+        if (!cowork_authorized(req, handle, hdrs)) return;
+        if (!cowork_input_enabled.load(std::memory_order_acquire)) {
+            metrics.record_rejection(403, RejectReason::forbidden);
+            handle.send(make_json_response(
+                403,
+                error_body(403, "desktop input is OFF (enable it in the web UI: Enable input ON/OFF)"),
+                std::move(hdrs)));
+            return;
+        }
+        std::vector<std::string> args;
+        std::string line;
+        {
+            const Json body = Json::parse(req.body, nullptr, false);
+            if (!body.is_discarded() && body.is_object() && body.contains("args") &&
+                body["args"].is_array()) {
+                for (const Json& a : body["args"]) {
+                    if (a.is_string()) args.push_back(a.get<std::string>());
+                }
+            } else if (!body.is_discarded() && body.is_object() && body.contains("action") &&
+                       body["action"].is_string()) {
+                line = body["action"].get<std::string>();
+                args = tools::split_desktop_input_line(line);
+            }
+        }
+        if (args.empty()) {
+            metrics.record_rejection(400, RejectReason::bad_request);
+            handle.send(make_json_response(
+                400, error_body(400, "missing 'action' string (e.g. \"click 100 200\")"),
+                std::move(hdrs)));
+            return;
+        }
+        if (line.empty()) {
+            for (const std::string& a : args) {
+                if (!line.empty()) line.push_back(' ');
+                line += a;
+            }
+        }
+        log::info("cowork input: " + line);
+        std::mutex* mu = &cowork_input_mu;
+        const auto t_recv = std::chrono::steady_clock::now();
+        std::thread([args = std::move(args), handle = std::move(handle),
+                     hdrs = std::move(hdrs), mu, t_recv]() mutable {
+            tools::DesktopInputResult r;
+            const auto t_start = std::chrono::steady_clock::now();
+            {
+                std::lock_guard lk(*mu);
+                r = tools::run_desktop_input(args);
+            }
+            const auto t_end = std::chrono::steady_clock::now();
+            Json j = Json::object();
+            j["ok"] = r.ok;
+            j["output"] = r.output;
+            // Timings d'execution (ms) pour le banc de mesure de latence.
+            j["wait_ms"] = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                t_start - t_recv)
+                                                .count()) /
+                           1000.0;
+            j["ms"] = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            t_end - t_start)
+                                            .count()) /
+                       1000.0;
+            handle.send(make_json_response(r.ok ? 200 : 400, j, std::move(hdrs)));
+        }).detach();
     }
 
     void start_background_telemetry() {

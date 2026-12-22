@@ -592,6 +592,21 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const emptyEl = $('empty-state'), emptyMetaEl = $('empty-meta');
   let sessions = [], activeId = null, pendingImages = [], controller = null;
   let model = 'seppia', hasVision = false, lastStats = null, serverDefaults = null, connTab = 'pi', hudLive = false, hudHistory = [], hudLastTurn = null;
+  // Stream Desktop : etat de la capture continue de l'ecran (bouton "Stream Desktop" + agent cw)
+  const livePref = (() => { try { return JSON.parse(localStorage.getItem('seppia.live') || '{}'); } catch (_) { return {}; } })();
+  const live = { on: false, stream: null, video: null, canvas: null, timer: 0, frame: '', stamp: 0, w: 0, h: 0, grab: null, cursor: null, userCursor: null, screen: null, inputEnabled: false, surface: '', note: null, res: livePref.res === 1080 ? 1080 : 720, every: [1, 2, 5, 10].includes(livePref.every) ? livePref.every : 2 };
+  window.seppiaLive = live;
+  live.note = () => {
+    let s = '[Live desktop frame ' + live.w + 'x' + live.h + ' captured at ' + new Date(live.stamp).toLocaleTimeString();
+    if (live.inputEnabled && live.screen) s += ' \u00b7 real screen ' + live.screen.w + 'x' + live.screen.h + ' \u00b7 pass desktop coordinates in FRAME pixels (' + live.w + 'x' + live.h + '): they are scaled automatically to the real screen';
+    if (live.inputEnabled && live.cursor) {
+      let f = '';
+      if (live.screen && live.screen.w && live.screen.h && live.w) f = ' (frame ' + Math.round(live.cursor.x * live.w / live.screen.w) + ',' + Math.round(live.cursor.y * live.h / live.screen.h) + ')';
+      s += ' \u00b7 agent VIRTUAL cursor at real ' + live.cursor.x + ',' + live.cursor.y + f + ' (small red arrow visible on the frame; move/click use this virtual cursor, not the user mouse)';
+    }
+    if (live.inputEnabled && live.userCursor) s += ' \u00b7 user real mouse at real ' + live.userCursor.x + ',' + live.userCursor.y + ' (visible in the captured image, ignore it for aiming)';
+    return s + ' - this is the current screen of the user desktop]';
+  };
   const cfg = { enableThinking: true, effort: '', temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' };
 
   const uid = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -967,14 +982,37 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
           ? { role: 'user', content: [...m.images.map((url) => ({ type: 'image_url', image_url: { url } })), ...(m.content ? [{ type: 'text', text: m.content }] : [])] }
           : { role: 'user', content: m.content || '' });
       else if (m.role === 'assistant' && !m.error)
-        out.push({ role: 'assistant', content: m.content || '', ...(m.tool_calls?.length ? { tool_calls: m.tool_calls } : {}) });
+        out.push({ role: 'assistant', content: m.content || '', ...(m.tool_calls?.length ? { tool_calls: m.tool_calls } : {}) }, ...(m.results || []));
+    }
+    // Stream Desktop : frame fraiche jointe a chaque requete.
+    // - Si la conversation se termine par un resultat d'outil (boucle agent), on AJOUTE un
+    //   nouveau message user avec la frame a la fin : le prefixe et son cache KV restent intacts
+    //   et l'ordre temporel est correct (frame apres l'action).
+    // - Sinon on joint la frame au dernier message user (comportement precedent).
+    if (live.on && live.frame) {
+      const note = live.note ? live.note() : '[Live desktop frame ' + live.w + 'x' + live.h + ' - this is the current screen of the user desktop]';
+      const framePart = { type: 'image_url', image_url: { url: live.frame } };
+      const last = out[out.length - 1];
+      const afterTool = !!last && (last.role === 'tool' || (last.role === 'assistant' && last.tool_calls?.length));
+      if (afterTool) {
+        out.push({ role: 'user', content: [framePart, { type: 'text', text: note }] });
+      } else {
+        let idx = -1;
+        for (let i = out.length - 1; i >= 0; i--) if (out[i].role === 'user') { idx = i; break; }
+        if (idx >= 0) {
+          const cur = out[idx];
+          const parts = typeof cur.content === 'string' ? (cur.content ? [{ type: 'text', text: cur.content }] : []) : [...cur.content];
+          out[idx] = { role: 'user', content: [...parts, framePart, { type: 'text', text: note }] };
+        }
+      }
     }
     return out;
   }
+  live.apiMessages = apiMessages;
 
   async function send() {
     const ta = $('prompt-input'), text = ta.value.trim();
-    if ((!text && !pendingImages.length) || controller) return;
+    if ((!text && !pendingImages.length) || controller || window.cw?.busy) return;
     const imgs = pendingImages.splice(0);
     renderImages(); ta.value = ''; autoResize();
     const s = ensureSession(text), msg = { role: 'user', content: text, images: imgs };
@@ -985,12 +1023,15 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     await stream(s);
   }
 
-  async function stream(s) {
+  async function stream(s) { await stream0(s); await window.cw?.after(s, stream); }
+
+  async function stream0(s) {
     const msg = { role: 'assistant', content: '', reasoning: '', thinkLabel: '', tool_calls: [], meta: null, error: null };
     const ui = asstView(msg, s.messages.length, true);
     $('chat-col').append(ui.wrap);
     scrollBottom();
 
+    if (live.on && live.grab) await live.grab();
     const payload = {
       model, messages: apiMessages(s), stream: true,
       enable_thinking: Boolean(cfg.enableThinking), stream_options: { include_usage: true },
@@ -1021,7 +1062,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       const tps = decodeS >= 0.05 && liveTokens > 0 ? liveTokens / decodeS : 0;
       return [
         phase,
-        tps > 0 && tps.toFixed(1) + ' tok/s',
+        (emaTps || tps) > 0 && (emaTps || tps).toFixed(1) + ' tok/s',
         liveTokens > 0 && fmtTok(liveTokens) + ' tok',
         'TTFT ' + ttftS.toFixed(2) + ' s',
       ].filter(Boolean).join(' · ');
@@ -1033,10 +1074,10 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       const ttftS = tFirst != null ? (tFirst - t0) / 1000 : null;
       const decodeS = tFirst != null ? (now - tFirst) / 1000 : 0;
       const avgTps = tFirst != null && decodeS >= 0.05 && liveTokens > 0 ? liveTokens / decodeS : 0;
-      updateHudDecode(avgTps, liveTokens, ttftS, elapsedS);
+      updateHudDecode(emaTps || avgTps, liveTokens, ttftS, elapsedS);
       if (tFirst != null && liveTokens > 0) {
         tokWin.push([now, liveTokens]);
-        while (tokWin.length > 2 && now - tokWin[0][0] > 500) tokWin.shift();
+        while (tokWin.length > 2 && now - tokWin[0][0] > 1000) tokWin.shift();
         const dtWin = (now - tokWin[0][0]) / 1000;
         const dTokWin = liveTokens - tokWin[0][1];
         const instTps = dtWin >= 0.08 && dTokWin > 0 ? dTokWin / dtWin : avgTps;
@@ -1071,7 +1112,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     };
 
     try {
-      const res = await apiFetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal }, true);
+      const res = await apiFetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(window.cw ? cw.payload(payload) : payload), signal: controller.signal }, true);
       if (!res.ok) {
         let eMsg = 'HTTP ' + res.status;
         try {
@@ -1368,9 +1409,587 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       location.href = u.toString();
     });
   }
+  /* ---------------- Stream Desktop : capture continue de l'ecran vers le modele ---------------- */
+  function installLiveStream() {
+    const css = document.createElement('style');
+    css.textContent = `
+#live-btn.on{border-color:var(--accent);color:var(--accent-text)}
+#live-dock{position:fixed;left:50%;transform:translateX(-50%);bottom:92px;z-index:65;width:272px;padding:8px;border:1px solid var(--line-strong);border-radius:10px;background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.35);display:flex;flex-direction:column;gap:6px;overflow:hidden}
+#live-dock[hidden]{display:none}
+#live-dock video,#live-dock img.live-preview{width:100%;max-height:150px;border-radius:6px;background:#000;display:block;cursor:move;touch-action:none}
+#live-dock img.live-preview{object-fit:contain}
+#live-dock.sized video,#live-dock.sized img.live-preview{flex:1 1 auto;min-height:0;max-height:none;height:auto;object-fit:contain}
+#live-dock .live-bar{display:flex;align-items:center;gap:6px;font-size:11px;cursor:move;touch-action:none;user-select:none}
+#live-dock .live-resize{position:absolute;right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize;touch-action:none;background:linear-gradient(135deg,transparent 50%,var(--line-strong) 50%,var(--line-strong) 58%,transparent 58%,transparent 72%,var(--line-strong) 72%,var(--line-strong) 80%,transparent 80%)}
+#live-dock .live-dot{width:8px;height:8px;border-radius:50%;background:#e5484d;flex:none;animation:livePulse 1.2s ease-in-out infinite}
+#live-dock select{font-size:11px;padding:1px 2px;border-radius:5px;border:1px solid var(--line-strong);background:transparent;color:inherit}
+#live-dock .live-stop{margin-left:auto;font-size:11px;padding:2px 8px;border-radius:6px;border:1px solid var(--line-strong);background:transparent;color:inherit;cursor:pointer}
+#live-dock .live-info{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-muted)}
+@keyframes livePulse{0%,100%{opacity:1}50%{opacity:.35}}`;
+    document.head.append(css);
+
+    const video = document.createElement('video');
+    video.muted = true; video.playsInline = true; video.autoplay = true;
+    const info = document.createElement('span'); info.className = 'live-info'; info.textContent = 'live';
+    const resSel = document.createElement('select'); resSel.title = 'Resolution envoyee au modele';
+    for (const r of [720, 1080]) { const o = document.createElement('option'); o.value = String(r); o.textContent = r + 'p'; o.selected = r === live.res; resSel.append(o); }
+    const everySel = document.createElement('select'); everySel.title = 'Intervalle entre deux images';
+    for (const s of [1, 2, 5, 10]) { const o = document.createElement('option'); o.value = String(s); o.textContent = s + ' s'; o.selected = s === live.every; everySel.append(o); }
+    const stop = document.createElement('button'); stop.type = 'button'; stop.className = 'live-stop'; stop.textContent = 'Stop';
+    const dot = document.createElement('span'); dot.className = 'live-dot';
+    const bar = document.createElement('div'); bar.className = 'live-bar'; bar.append(dot, info, resSel, everySel, stop);
+    const dock = document.createElement('div'); dock.id = 'live-dock'; dock.hidden = true; dock.append(video, bar);
+    // Apercu pour la capture serveur (ecran primaire) : <img> a la place de la <video> getDisplayMedia.
+    const previewImg = document.createElement('img'); previewImg.className = 'live-preview'; previewImg.alt = ''; previewImg.style.display = 'none';
+    live.preview = previewImg; live.backend = '';
+    video.after(previewImg);
+    const resizeGrip = document.createElement('div'); resizeGrip.className = 'live-resize'; resizeGrip.title = 'Redimensionner (glisser la barre ou la video pour deplacer, double-clic sur la barre pour reinitialiser)';
+    dock.append(resizeGrip);
+    document.body.append(dock);
+    live.video = video;
+
+    /* deplacement + redimensionnement du dock (position/taille memorisees) */
+    let dockGeom = null;
+    try { dockGeom = JSON.parse(localStorage.getItem('seppia.liveDock') || 'null'); } catch (_) {}
+    if (!dockGeom || typeof dockGeom !== 'object' || !isFinite(dockGeom.left) || !isFinite(dockGeom.top) || !isFinite(dockGeom.w) || !isFinite(dockGeom.h)) dockGeom = null;
+    const saveDockGeom = () => { try { localStorage.setItem('seppia.liveDock', JSON.stringify(dockGeom)); } catch (_) {} };
+    function clampDock(g) {
+      const w = Math.min(Math.max(200, g.w), Math.max(200, innerWidth - 8));
+      const h = Math.min(Math.max(140, g.h), Math.max(140, innerHeight - 8));
+      return { left: Math.min(Math.max(4, g.left), Math.max(4, innerWidth - w - 4)), top: Math.min(Math.max(4, g.top), Math.max(4, innerHeight - h - 4)), w, h };
+    }
+    function applyDockGeom() {
+      if (!dockGeom) return;
+      dockGeom = clampDock(dockGeom);
+      dock.style.left = dockGeom.left + 'px'; dock.style.top = dockGeom.top + 'px';
+      dock.style.width = dockGeom.w + 'px'; dock.style.height = dockGeom.h + 'px';
+      dock.style.transform = 'none'; dock.style.bottom = 'auto';
+      dock.classList.add('sized');
+    }
+    function resetDockGeom() {
+      dockGeom = null; try { localStorage.removeItem('seppia.liveDock'); } catch (_) {}
+      dock.style.cssText = ''; dock.classList.remove('sized');
+    }
+    function initDockGeom() { const r = dock.getBoundingClientRect(); dockGeom = clampDock({ left: r.left, top: r.top, w: r.width, h: r.height }); applyDockGeom(); }
+    function showDock() { dock.hidden = false; if (dockGeom) applyDockGeom(); else initDockGeom(); }
+    function startDockDrag(e) {
+      if (e.button !== 0 || e.target.closest('select,button,input')) return;
+      if (!dockGeom) initDockGeom();
+      const sx = e.clientX, sy = e.clientY, ox = dockGeom.left, oy = dockGeom.top;
+      const move = ev => { dockGeom = clampDock({ ...dockGeom, left: ox + (ev.clientX - sx), top: oy + (ev.clientY - sy) }); applyDockGeom(); };
+      const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); saveDockGeom(); };
+      addEventListener('pointermove', move); addEventListener('pointerup', up);
+      e.preventDefault();
+    }
+    bar.addEventListener('pointerdown', startDockDrag);
+    video.addEventListener('pointerdown', startDockDrag);
+    previewImg.addEventListener('pointerdown', startDockDrag);
+    bar.addEventListener('dblclick', e => { if (!e.target.closest('select,button,input')) resetDockGeom(); });
+    resizeGrip.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      if (!dockGeom) initDockGeom();
+      const sx = e.clientX, sy = e.clientY, ow = dockGeom.w, oh = dockGeom.h, left = dockGeom.left, top = dockGeom.top;
+      const move = ev => {
+        const w = Math.min(Math.max(200, ow + (ev.clientX - sx)), Math.max(200, innerWidth - left - 4));
+        const h = Math.min(Math.max(140, oh + (ev.clientY - sy)), Math.max(140, innerHeight - top - 4));
+        dockGeom = { left, top, w, h }; applyDockGeom();
+      };
+      const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); saveDockGeom(); };
+      addEventListener('pointermove', move); addEventListener('pointerup', up);
+      e.preventDefault(); e.stopPropagation();
+    });
+    addEventListener('resize', () => { if (dockGeom && !dock.hidden) applyDockGeom(); });
+
+    const streamBtn = document.createElement('button');
+    streamBtn.type = 'button'; streamBtn.id = 'live-btn'; streamBtn.className = 'chip';
+    streamBtn.title = 'Stream Desktop : envoie en continu une image de l\'ecran au modele (au lieu de captures ponctuelles)';
+    streamBtn.textContent = 'Stream Desktop';
+    streamBtn.addEventListener('click', () => { if (live.on) stopLive(); else startLive(); });
+    const anchor = $('attach-btn');
+    if (anchor) anchor.after(streamBtn); else $('composer-box')?.prepend(streamBtn);
+
+    function updateInfo() {
+      info.textContent = live.on ? (live.w ? live.w + '×' + live.h : 'init…') + ' · ' + live.every + ' s' : 'off';
+      streamBtn.classList.toggle('on', live.on);
+      streamBtn.textContent = live.on ? 'Stream Desktop ●' : 'Stream Desktop';
+    }
+    function saveLive() { try { localStorage.setItem('seppia.live', JSON.stringify({ res: live.res, every: live.every })); } catch (_) {} }
+    let grabPromise = null, grabNext = null;
+    async function liveInputRequest(action) {
+      const S = window.__SEPPIA_COWORK__;
+      if (!S?.shell || !S.token) return null;
+      const key = localStorage.getItem('seppia.apiKey');
+      try {
+        const r = await fetch('/v1/cowork/input', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Cowork-Token': S.token, ...(key && { Authorization: 'Bearer ' + key }) }, body: JSON.stringify({ action }) });
+        if (!r.ok) return null;
+        const j = await r.json();
+        return j.ok ? String(j.output || '').trim() : null;
+      } catch (_) { return null; }
+    }
+    async function refreshCursor() {
+      if (!live.on || !live.inputEnabled) return;
+      // Une seule requete (apos + pos + screen) au lieu de trois.
+      const st = await liveInputRequest('state');
+      if (!st) return;
+      for (const line of st.split(/\r?\n/)) {
+        const t = line.trim().split(/\s+/);
+        if (t.length < 3) continue;
+        const x = Number(t[1]), y = Number(t[2]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (t[0] === 'apos') live.cursor = { x, y };
+        else if (t[0] === 'pos') live.userCursor = { x, y };
+        else if (t[0] === 'screen' && x > 0 && y > 0) live.screen = { w: x, h: y };
+      }
+    }
+    live.refreshCursor = refreshCursor;
+    function drawCursorMark(g, w, h) {
+      // Le curseur virtuel est deja dessine a l'ecran (petite fleche rouge de l'overlay, capturee avec l'image) :
+      // on ne redessine plus rien sur la frame (evite le double marqueur / anneau en trop).
+      return;
+    }
+    async function grabServer() {
+      // Capture serveur de l'ecran PRIMAIRE (GET /v1/cowork/screen, JPEG) : toujours le meme ecran
+      // que celui pilote par l'input, meme en multi-ecrans.
+      const S = window.__SEPPIA_COWORK__;
+      if (!S?.token) return;
+      const maxW = live.res === 1080 ? 1920 : 1280;
+      let r;
+      try { r = await fetch('/v1/cowork/screen?w=' + maxW + '&q=80', { headers: { 'X-Cowork-Token': S.token }, cache: 'no-store' }); } catch (_) { return; }
+      if (!r.ok) return;
+      const blob = await r.blob();
+      let bmp;
+      try { bmp = await createImageBitmap(blob); } catch (_) { return; }
+      if (live.inputEnabled) await refreshCursor();
+      if (!live.on) { try { bmp.close(); } catch (_) {} return; }
+      const w = bmp.width, h = bmp.height;
+      const c = live.canvas || (live.canvas = document.createElement('canvas'));
+      if (c.width !== w) c.width = w;
+      if (c.height !== h) c.height = h;
+      const g = c.getContext('2d');
+      g.drawImage(bmp, 0, 0, w, h);
+      try { bmp.close(); } catch (_) {}
+      drawCursorMark(g, w, h);
+      try { live.frame = c.toDataURL('image/jpeg', 0.82); } catch (_) { return; }
+      live.w = w; live.h = h; live.stamp = Date.now();
+      if (live.preview) {
+        try { if (live.previewUrl) URL.revokeObjectURL(live.previewUrl); live.previewUrl = URL.createObjectURL(blob); live.preview.src = live.previewUrl; } catch (_) {}
+      }
+      updateInfo();
+    }
+    async function doGrab() {
+      if (!live.on) return;
+      if (live.backend === 'server') return grabServer();
+      if (!video.videoWidth || video.readyState < 2) return;
+      const maxW = live.res === 1080 ? 1920 : 1280, maxH = live.res === 1080 ? 1080 : 720;
+      const k = Math.min(maxW / video.videoWidth, maxH / video.videoHeight, 1);
+      const w = Math.max(2, Math.round(video.videoWidth * k / 2) * 2), h = Math.max(2, Math.round(video.videoHeight * k / 2) * 2);
+      if (live.inputEnabled) await refreshCursor();
+      if (!live.on) return;
+      const c = live.canvas || (live.canvas = document.createElement('canvas'));
+      if (c.width !== w) c.width = w;
+      if (c.height !== h) c.height = h;
+      const g = c.getContext('2d');
+      g.drawImage(video, 0, 0, w, h);
+      drawCursorMark(g, w, h);
+      try { live.frame = c.toDataURL('image/jpeg', 0.82); } catch (_) { return; }
+      live.w = w; live.h = h; live.stamp = Date.now();
+      updateInfo();
+    }
+    function grabLive() {
+      // Capture a la demande : si une capture est en cours, on attend sa fin puis on en refait une fraiche
+      // (l'appelant ne recoit jamais une frame perimee a cause du timer).
+      if (!live.on) return Promise.resolve();
+      if (live.backend !== 'server' && (!video.videoWidth || video.readyState < 2)) return Promise.resolve();
+      if (!grabPromise) {
+        grabPromise = doGrab().finally(() => { grabPromise = null; grabNext = null; });
+        return grabPromise;
+      }
+      if (!grabNext) grabNext = grabPromise.then(() => { grabNext = null; return grabLive(); });
+      return grabNext;
+    }
+    live.grab = grabLive;
+    function timerGrab() { if (!grabPromise) grabLive(); }
+    function arm() { clearInterval(live.timer); live.timer = live.on ? setInterval(timerGrab, live.every * 1000) : 0; }
+    async function startLive() {
+      if (live.on) return;
+      if (!hasVision) { alert('Vision desactivee sur ce serveur : lancez le .bat VISION (ou ajoutez --vision) pour utiliser Stream Desktop.'); return; }
+      // 1) Capture serveur de l'ecran PRIMAIRE (GET /v1/cowork/screen) : jamais le mauvais ecran.
+      const S = window.__SEPPIA_COWORK__;
+      if (S?.shell && S.token) {
+        try {
+          const r = await fetch('/v1/cowork/screen?w=' + (live.res === 1080 ? 1920 : 1280) + '&q=80', { headers: { 'X-Cowork-Token': S.token }, cache: 'no-store' });
+          if (r.ok && String(r.headers.get('content-type') || '').includes('image/jpeg')) {
+            const blob = await r.blob();
+            if (blob.size > 1000) {
+              live.backend = 'server'; live.surface = 'monitor'; live.stream = null;
+              live.on = true; live.cursor = null; live.userCursor = null;
+              video.style.display = 'none'; if (previewImg) { previewImg.style.display = 'block'; try { if (live.previewUrl) URL.revokeObjectURL(live.previewUrl); live.previewUrl = URL.createObjectURL(blob); previewImg.src = live.previewUrl; } catch (_) {} }
+              showDock(); grabLive(); arm(); updateInfo();
+              return;
+            }
+          }
+        } catch (_) {}
+      }
+      // 2) Repli : capture navigateur (getDisplayMedia, ecran choisi dans la boite Chrome).
+      if (!navigator.mediaDevices?.getDisplayMedia) { alert('Partage d\'ecran indisponible : ouvrez cette page via http://127.0.0.1 ou https.'); return; }
+      live.backend = 'browser'; video.style.display = ''; if (previewImg) previewImg.style.display = 'none';
+      let st;
+      try {
+        st = await navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 10, max: 15 }, cursor: 'always', displaySurface: 'monitor' }, audio: false });
+      } catch (_) { return; }
+      const track = st.getVideoTracks()[0];
+      live.surface = track?.getSettings?.()?.displaySurface || '';
+      if (live.inputEnabled && live.surface && live.surface !== 'monitor') {
+        try { st.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        alert('Input active : partagez l\'ecran ENTIER (pas une fenetre ni un onglet) pour que les clics soient precis.');
+        return;
+      }
+      live.stream = st; live.on = true; live.cursor = null; live.userCursor = null;
+      video.srcObject = st;
+      try { await video.play(); } catch (_) {}
+      track?.addEventListener('ended', stopLive);
+      showDock();
+      grabLive(); arm(); updateInfo();
+    }
+    function stopLive() {
+      if (!live.on && !live.stream) return;
+      live.on = false; clearInterval(live.timer); live.timer = 0; live.frame = ''; live.w = live.h = 0; live.cursor = null; live.userCursor = null; live.surface = '';
+      try { live.stream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      live.stream = null; video.srcObject = null; live.backend = '';
+      if (live.preview) { try { if (live.previewUrl) URL.revokeObjectURL(live.previewUrl); } catch (_) {} live.previewUrl = ''; live.preview.removeAttribute('src'); }
+      dock.hidden = true; updateInfo();
+    }
+    resSel.addEventListener('change', () => { live.res = Number(resSel.value) === 1080 ? 1080 : 720; saveLive(); grabLive(); });
+    everySel.addEventListener('change', () => { const v = Number(everySel.value); live.every = [1, 2, 5, 10].includes(v) ? v : 2; saveLive(); arm(); });
+    stop.addEventListener('click', stopLive);
+    addEventListener('pagehide', stopLive);
+    updateInfo();
+  }
+
+  installLiveStream();
   load(); syncTheme(); syncSettings(); syncApiKey(); renderSessions(); renderChat(); pollStats();
   setInterval(() => { if (!document.hidden) pollStats(); }, 1000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pollStats(); });
+})();
+</script>
+<style>
+#cw-panel{position:fixed;top:0;right:0;bottom:0;z-index:40;display:flex;flex-direction:column;gap:8px;padding:12px 12px 12px 16px;border-left:1px solid var(--line-strong);overflow:auto;font-size:13px}
+#cw-panel textarea,#cw-panel input[type=text],#cw-panel select{width:100%;background:transparent;color:inherit;border:1px solid var(--line-strong);border-radius:6px;padding:6px}
+#cw-panel option{color:#000}#cw-panel pre{white-space:pre-wrap}#cw-panel iframe{flex:1;min-height:300px;background:#fff;border:0}
+.cw-grip{position:fixed;top:0;bottom:0;width:6px;cursor:col-resize;z-index:41}.cw-grip:hover{background:var(--line-strong)}
+</style>
+<script>
+(() => {
+const $=id=>document.getElementById(id), KEY='seppia.cowork';
+const P={'Claude-like':'Answer in the user language. Be brief and direct: no preamble, no recap, no filler. Simple question, short answer. Think carefully before answering; if a request is truly ambiguous, ask one question. Say when you are unsure; never invent files, APIs or results.',
+'Codeur':'You are a coding agent. Answer in the user language. Read the relevant files before editing. Write complete working code, no placeholders. Make the smallest change that solves the task. Keep chat text very short: put code in files (write_file) when a folder is open, then summarize in 1-3 lines. Never claim code was tested unless a tool ran it.'};
+const C=Object.assign({persona:'Claude-like',custom:'',skills:[],mcp:'',side:272,w:460},JSON.parse(localStorage.getItem(KEY)||'{}'));
+const save=()=>localStorage.setItem(KEY,JSON.stringify(C));
+{const u=new URL(location.href),t=u.searchParams.get('cw_token');if(t){C.token=t.trim();save();u.searchParams.delete('cw_token');history.replaceState(null,'',u.pathname+(u.search||'')+u.hash)}}
+let dir=null, plan='', mcp={}, depth=0;
+let inputState={available:false,enabled:false};
+async function fetchInputState(){
+  const S=window.__SEPPIA_COWORK__;
+  if(!S?.shell||!S.token){inputState={available:false,enabled:false};updateInputUI();return}
+  const key=localStorage.getItem('seppia.apiKey');
+  try{const r=await fetch('/v1/cowork/input/state',{headers:{'X-Cowork-Token':S.token,...(key&&{Authorization:'Bearer '+key})}});
+    if(r.ok){const j=await r.json();inputState={available:!!j.available,enabled:!!j.enabled}}}catch(_){}
+  updateInputUI();
+}
+async function setInputEnabled(on){
+  const S=window.__SEPPIA_COWORK__;
+  if(!S?.shell||!S.token)return;
+  const key=localStorage.getItem('seppia.apiKey');
+  try{const r=await fetch('/v1/cowork/input/state',{method:'POST',headers:{'Content-Type':'application/json','X-Cowork-Token':S.token,...(key&&{Authorization:'Bearer '+key})},body:JSON.stringify({enabled:!!on})});
+    if(r.ok){const j=await r.json();inputState={available:!!j.available,enabled:!!j.enabled}}}catch(_){}
+  if(inputState.enabled){const L=window.seppiaLive;if(L?.on&&L.surface&&L.surface!=='monitor')alert('Input active mais le stream partage une fenetre/onglet : relancez Stream Desktop et choisissez « Ecran entier » pour que les clics tombent juste.');}
+  updateInputUI();
+}
+function updateInputUI(){
+  for(const p of ['cw-input','cw-input2']){
+    const b=$(p+'-btn'), s=$(p+'-state');
+    if(b){b.textContent='Enable input : '+(inputState.enabled?'ON':'OFF');b.classList.toggle('on',inputState.enabled);b.disabled=!inputState.available;b.title=inputState.available?'Active/desactive le controle souris+clavier par l\'agent (serveur seppia)':'Indisponible : serveur lance sans --cowork-shell'}
+    if(s)s.textContent=!inputState.available?'indisponible (--cowork-shell requis)':(inputState.enabled?'ON — curseur virtuel de l\'agent affiché, il peut cliquer/taper sur ce PC':'OFF');
+  }
+  const L=window.seppiaLive;
+  if(L){L.inputEnabled=!!inputState.enabled;if(L.inputEnabled&&L.refreshCursor)L.refreshCursor();}
+}
+function inputToggleEls(id){
+  return [el('button',{type:'button',id:id+'-btn',className:'chip',onclick:()=>setInputEnabled(!inputState.enabled)},'Enable input : OFF'),el('span',{id:id+'-state',style:'font-size:11px;opacity:.75'})];
+}
+const el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
+const btn=(t,f)=>el('button',{type:'button',className:'chip',textContent:t,onclick:f});
+
+/* panneau redimensionnable */
+const panel=el('div',{id:'cw-panel',hidden:true}), grip=el('div',{className:'cw-grip',hidden:true});
+const side=document.querySelector('.sidebar'), sgrip=el('div',{className:'cw-grip'});
+document.body.append(panel,grip,sgrip);
+function layout(){
+  const w=Math.min(C.w,innerWidth*.8);
+  panel.style.width=w+'px'; grip.style.right=w-3+'px'; grip.hidden=panel.hidden;
+  document.body.style.boxSizing='border-box'; document.body.style.paddingRight=!panel.hidden&&innerWidth>=1024?w+'px':'';
+  sgrip.hidden=!side||innerWidth<1024;
+  if(!sgrip.hidden){side.style.width=side.style.minWidth=side.style.flexBasis=C.side+'px'; sgrip.style.left=side.getBoundingClientRect().right-3+'px';}
+}
+function drag(g,f){g.onpointerdown=e=>{g.setPointerCapture(e.pointerId);panel.style.pointerEvents='none';
+  g.onpointermove=m=>{f(m.clientX);layout()};g.onpointerup=()=>{g.onpointermove=null;panel.style.pointerEvents='';save()}}}
+drag(grip,x=>C.w=Math.max(280,innerWidth-x)); drag(sgrip,x=>C.side=Math.min(520,Math.max(200,x))); addEventListener('resize',layout);
+function open(title,...body){panel.style.background=getComputedStyle(document.body).backgroundColor;panel.hidden=false;
+  panel.replaceChildren(el('div',{},el('b',{textContent:title+'  '}),btn('Fermer',()=>{panel.hidden=true;layout()})),...body);layout()}
+
+/* reglages : persona, skills, MCP, dossier */
+function settings(){
+  const sel=el('select',{onchange:e=>{C.persona=e.target.value;save();settings()}},...[...Object.keys(P),'Perso'].map(n=>el('option',{textContent:n,selected:n===C.persona})));
+  const custom=el('textarea',{rows:4,value:C.custom,hidden:C.persona!=='Perso',placeholder:'Votre persona',oninput:e=>{C.custom=e.target.value;save()}});
+  const skills=C.skills.map((s,i)=>el('div',{},el('input',{type:'checkbox',checked:s.on,onchange:e=>{s.on=e.target.checked;save()}}),' '+s.name+' ',btn('x',()=>{C.skills.splice(i,1);save();settings()})));
+  const imp=el('input',{type:'file',accept:'.md,.txt',multiple:true,onchange:async e=>{for(const f of e.target.files)C.skills.push({name:f.name,text:await f.text(),on:true});save();settings()}});
+  const urls=el('textarea',{rows:3,value:C.mcp,placeholder:'URL MCP (HTTP), une par ligne',oninput:e=>{C.mcp=e.target.value;save()}});
+  const state=el('div',{textContent:Object.keys(mcp).length+' outil(s) MCP'});
+  open('Cowork',el('label',{textContent:'Persona'}),sel,custom,el('label',{textContent:'Skills (.md)'}),...skills,imp,
+    el('label',{textContent:'MCP'}),urls,btn('Connecter',async()=>{state.textContent=await connect()}),state,
+    btn(dir?'Dossier : '+dir.name:'Ouvrir un dossier de travail',async()=>{if(!window.showDirectoryPicker)return alert('Utilisez Chrome ou Edge.');try{dir=await showDirectoryPicker({mode:'readwrite'});settings()}catch(_){}}),
+    el('pre',{textContent:plan}),...extras());
+}
+async function rpc(s,method,params,note){
+  const r=await fetch(s.url,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',...(s.sid&&{'Mcp-Session-Id':s.sid})},body:JSON.stringify({jsonrpc:'2.0',method,params,...(!note&&{id:++s.n})})});
+  s.sid=r.headers.get('Mcp-Session-Id')||s.sid; if(note)return;
+  if(!r.ok)throw Error('HTTP '+r.status);
+  const t=await r.text(), all=(r.headers.get('content-type')||'').includes('event-stream')?t.split('\n').filter(l=>l.startsWith('data:')).map(l=>JSON.parse(l.slice(5))):[JSON.parse(t)];
+  const m=all.find(x=>x.id===s.n); if(!m||m.error)throw Error(m?.error?.message||'reponse MCP vide'); return m.result;
+}
+async function connect(){
+  mcp={}; const errs=[];
+  for(const url of C.mcp.split('\n').map(u=>u.trim()).filter(Boolean))try{
+    const s={url,n:0};
+    await rpc(s,'initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'seppia-cowork',version:'1'}});
+    await rpc(s,'notifications/initialized',{},true);
+    for(const t of (await rpc(s,'tools/list',{})).tools)mcp['mcp_'+t.name]={s,t};
+  }catch(e){errs.push(url+' : '+e.message)}
+  return Object.keys(mcp).length+' outil(s) MCP. '+errs.join(' ; ');
+}
+
+/* outils de l'agent */
+const fn=(name,description,props)=>({type:'function',function:{name,description,parameters:{type:'object',properties:Object.fromEntries(props.map(p=>[p,{type:'string'}])),required:props}}});
+function tools(){
+  const t=[fn('update_plan','Show the task checklist to the user (multi-step tasks only)',['plan'])];
+  if(dir)t.push(fn('list_files','List a folder of the workspace ("" = root)',['path']),fn('read_file','Read a text file',['path']),fn('write_file','Create or overwrite a text file',['path','content']));
+  for(const [name,{t:m}] of Object.entries(mcp))t.push({type:'function',function:{name,description:m.description||'',parameters:m.inputSchema}});
+  if(C.token||window.__SEPPIA_COWORK__?.token)t.push(fn('run_command','Run a shell command on the user PC, in the working folder',['command']));
+  if(window.__SEPPIA_COWORK__?.shell&&inputState.enabled)t.push({type:'function',function:{name:'desktop',description:'Control the mouse and keyboard of this PC (desktop input is ON). move X Y moves the AGENT VIRTUAL CURSOR (small red arrow visible on the frame); the user real mouse is NOT moved. click/drag/scroll/down/up briefly borrow the real pointer at the virtual cursor position (user input held then replayed) and restore it. apos = virtual cursor, pos = user real mouse. Coordinates are FRAME pixels, auto-scaled. actions: "screen", "state", "move X Y", "click X Y [left|right|middle] [n]", "down [btn]", "up [btn]", "drag X1 Y1 X2 Y2 [ms]" (one straight stroke), "path X1 Y1 X2 Y2 ... [ms]" (freehand curve: continuous stroke through a polyline, up to 256 points), "circle CX CY R [ms]" / "ellipse CX CY RX RY [ms]" (smooth closed curve stroke), "scroll N [X Y]" (N>0 up). For drawing: use circle/ellipse for round shapes (head, eyes) and path for curved strokes (ears, mouth, whiskers), not only straight drags, "type TEXT", "paste TEXT" (clipboard + Ctrl+V, best for long text), "key ctrl+s" (enter, tab, esc, shift+tab, f5, up/down/left/right, win+r...), "press w 60" (hold a key for games), "keydown w" / "keyup w" (long hold), "wait MS". KEYBOARD MOVEMENT: do not spam key taps to cover a distance; compute the hold time and send ONE press. Movement is usually an initial impulse at keydown plus speed * hold time (read the values on the game HUD/prompt): MS = max(20, (distance - impulse) / speed * 1000). In the Latency Ball test: impulse 80 px, speed 560 px/s, so 300 px -> press right 393; a tap moves ~80 px. FAST INPUT: short codes at the virtual cursor: 1 left click, 2 right click, 3 double-click, 4 scroll up, 5 scroll down, 6 enter, 7 esc, 8 tab; a bare key name ("r", "space", "w") is a key tap. Use "seq step ; step ; ..." to run up to 12 steps in ONE call with a precise server-side timeline, e.g. "seq move 640 360 ; wait 50 ; 2 ; r ; space" (semicolon separates steps, never put a semicolon inside typed text). The whole step list goes INSIDE the action string: {"action":"seq move 640 360 ; wait 50 ; 2"} - never a second key like {"action":"seq","move ...":""}. Prefer seq for combos, games and repeated actions to avoid extra round trips. Games often only need the keyboard. Do small steps then check the fresh live frame attached to the next request to verify.',parameters:{type:'object',properties:{action:{type:'string',description:'ONE single string with everything inside (never a second key): {"action":"seq move 512 300 ; wait 50 ; 1"} or {"action":"click 512 300 left"} or {"action":"press right 400"} or {"action":"screen"}'}},required:['action']}}});
+  t.push({type:'function',function:{name:'spawn_agents',description:'Run up to 3 independent sub-tasks in separate sub-agents. Give each task all the context it needs.',parameters:{type:'object',properties:{tasks:{type:'array',items:{type:'string'},maxItems:3}},required:['tasks']}}});
+  return t;
+}
+async function walk(path,create,isDir){
+  const parts=path.split('/').filter(p=>p&&p!=='.'), last=isDir?null:parts.pop(); let d=dir;
+  for(const p of parts)d=await d.getDirectoryHandle(p,{create});
+  return isDir?d:d.getFileHandle(last,{create});
+}
+async function run0(name,a){
+  if(name==='update_plan'){plan=a.plan;open('Plan',el('pre',{textContent:plan}));return 'ok'}
+  if(mcp[name]){if(!confirm('Autoriser '+name+' ?\n'+JSON.stringify(a).slice(0,600)))return 'Refused by user';
+    return JSON.stringify((await rpc(mcp[name].s,'tools/call',{name:mcp[name].t.name,arguments:a})).content)}
+  if(!dir)return 'No workspace folder';
+  if(name==='list_files'){const out=[];for await(const [n,h] of (await walk(a.path||'',false,true)).entries())out.push(n+(h.kind==='directory'?'/':''));return out.join('\n')}
+  if(name==='read_file')return (await (await (await walk(a.path)).getFile()).text()).slice(0,100000);
+  if(name==='write_file'){if(!confirm('Ecrire '+a.path+' ('+a.content.length+' caracteres) ?'))return 'Refused by user';
+    const w=await (await walk(a.path,true)).createWritable();await w.write(a.content);await w.close();return 'written'}
+  return 'Unknown tool';
+}
+window.cw={busy:false,
+  payload(p){
+    const sys=[C.persona==='Perso'?C.custom:P[C.persona],...C.skills.filter(s=>s.on).map(s=>'## Skill: '+s.name+'\n'+s.text)];
+    const m=p.messages[0]?.role==='system'?p.messages.shift().content:'';
+    const L=window.seppiaLive;
+    if(L?.on)sys.push('# Live desktop\nA live desktop capture is active: every request automatically carries a fresh '+L.w+'x'+L.h+' frame of the user\'s screen (in the last user message, or as a new user message right after your last tool result), marked "[Live desktop frame ... - this is the current screen]". To check on-screen results, read that attached frame instead of asking the user for a screenshot.');
+    if(L?.on&&inputState.enabled)sys.push('# Desktop control (mouse + keyboard)\nDesktop input is ON: use the desktop tool (argument action) to control the mouse and keyboard of this PC:\n- Coordinates for move/click/drag/path/circle/ellipse/scroll (and inside seq) are FRAME pixels (the frame you see, '+L.w+'x'+L.h+'): the app scales them automatically to the real screen ('+(L.screen?L.screen.w+'x'+L.screen.h:'see action screen')+').\n- The agent has its own VIRTUAL cursor (small red arrow visible on the frame). "move X Y" moves only this virtual cursor: the user real mouse is NOT moved and its position does not matter. "click", "drag", "scroll", "down/up" temporarily borrow the real pointer at the virtual cursor position (a few ms; the user physical input is held then replayed) and restore the user mouse afterwards.\n- "apos" = virtual cursor position (use this one), "pos" = user real mouse (ignore it for aiming), "state" = both + screen in one call. The frame note gives the virtual cursor position in real and frame pixels.\n- mouse (apps): move X Y | click X Y [left|right|middle] [n] | down [btn] | up [btn] | drag X1 Y1 X2 Y2 [ms] (one straight stroke) | path X1 Y1 X2 Y2 ... [ms] (freehand curve stroke, up to 256 points) | circle CX CY R [ms] | ellipse CX CY RX RY [ms] (smooth closed curves) | scroll N [X Y] (N>0 up). For drawings use circle/ellipse for round shapes and path for curves, not only straight drags.\n- keyboard: type TEXT | paste TEXT (clipboard + Ctrl+V, best for long text) | key COMBO (ctrl+s, alt+f4, enter, space, tab, esc, shift+tab, f5, r, up/down/left/right, win+r...) | press COMBO MS (hold then auto-release) | keydown COMBO / keyup COMBO (long hold, auto-released after 15 s) | wait MS.\n- Keyboard movement in games: do NOT repeat taps to cover a distance. Compute the hold time and send ONE "press KEY MS". Movement = an initial impulse at keydown (80 px in the Latency Ball test) + speed * hold time (560 px/s there), so MS = max(20, (distance - impulse) / speed * 1000). Example: 300 px with 80 px impulse at 560 px/s -> (300-80)/0.56 = 393 -> press right 393. A short tap moves ~impulse px. Read the actual values from the HUD/prompt of the game you are playing, and verify the position on the next frame; if short, send one small correction press.\n- FAST INPUT: short codes act at the virtual cursor: 1=left click, 2=right click, 3=double-click, 4=scroll up, 5=scroll down, 6=enter, 7=esc, 8=tab; a bare key name ("r", "space", "w") is a key tap.\n- "seq step ; step ; ..." runs up to 12 steps in ONE tool call on a precise server-side timeline, e.g. "seq move 640 360 ; wait 50 ; 2 ; r ; space". Use seq for combos, games (move + click + keys) and repeated actions to avoid extra round trips; \';\' separates steps and cannot appear inside typed text.\nAct fast: for routine desktop actions keep reasoning short and call desktop directly. Work in small steps, then look at the fresh live frame attached to the next request to verify the result before the next action. Avoid destructive shortcuts (win+l, ctrl+alt+del) and ask the user before anything risky.');
+    else if(L?.on&&!window.__SEPPIA_COWORK__?.shell)sys.push('# Desktop control (mouse + keyboard)\nYou can drive the user\'s PC with shell commands using seppia-input.exe (available in PATH):\n- seppia-input.exe screen -> real screen size "W H"; seppia-input.exe pos -> cursor "X Y". The live frame may be downscaled: scale your coordinates using screen.\n- mouse: seppia-input.exe move X Y | click X Y [left|right|middle] [n] | down [btn] | up [btn] | drag X1 Y1 X2 Y2 [ms] (one straight stroke) | path X1 Y1 X2 Y2 ... [ms] (freehand curve stroke) | circle CX CY R [ms] | ellipse CX CY RX RY [ms] (smooth closed curves) | scroll N [X Y] (N>0 up). For drawings use circle/ellipse for round shapes and path for curves, not only straight drags.\n- keyboard: seppia-input.exe type TEXT | paste TEXT (clipboard + Ctrl+V, best for long text) | key COMBO (ctrl+s, alt+f4, enter, tab, esc, shift+tab, f5, up/down/left/right, win+r...) | wait MS.\nWork in small steps (one action or a short sequence), then look at the fresh live frame attached to the next request to verify the result before the next action. Avoid destructive shortcuts (win+l, ctrl+alt+del) and ask the user before anything risky.');
+    p.messages.unshift({role:'system',content:[...sys,m].filter(Boolean).join('\n\n')});
+    if(p.repeat_penalty<1)delete p.repeat_penalty;
+    if(C.persona==='Codeur'&&p.temperature==null)p.temperature=0.3;
+    model=p.model; p.tools=tools(); return p;
+  },
+  async after(s,next){
+    const m=s.messages[s.messages.length-1];
+    if(m?.role!=='assistant'||!m.tool_calls?.length||m.results||m.error||m.meta?.aborted){depth=0;return}
+    this.busy=true;m.results=[];
+    for(const c of m.tool_calls){let r;try{r=await run(c.function.name,JSON.parse(c.function.arguments||'{}'))}catch(e){r='Error: '+e.message}
+      m.results.push({role:'tool',tool_call_id:c.id,content:String(r)})}
+    this.busy=false;
+    if(++depth<120)await next(s);else depth=0;
+  }};
+
+/* apercu du code */
+function preview(code){
+  const html=/^\s*(<!doctype|<html|<svg|<div|<style)/i.test(code);
+  open('Apercu',btn('Telecharger',()=>el('a',{href:URL.createObjectURL(new Blob([code])),download:html?'apercu.html':'code.txt'}).click()),
+    html?el('iframe',{sandbox:'allow-scripts',srcdoc:code}):el('pre',{textContent:code}));
+}
+new MutationObserver(()=>document.querySelectorAll('#chat-col .md pre:not([data-cw])').forEach(pre=>{pre.dataset.cw=1;
+  pre.before(btn('Apercu',()=>preview((pre.querySelector('code')||pre).textContent)))})).observe($('chat-col'),{childList:true,subtree:true});
+
+/* pieces jointes : video -> 8 images, texte -> message */
+const once=(o,ev)=>new Promise((ok,ko)=>{o.addEventListener(ev,ok,{once:true});o.addEventListener('error',ko,{once:true})});
+async function attach(files){
+  for(const f of files)try{
+    const ta=$('prompt-input'), input=$('image-input');
+    if(f.type.startsWith('video/')){
+      const v=el('video',{muted:true,preload:'auto',src:URL.createObjectURL(f)});await once(v,'loadeddata');
+      const c=el('canvas'),k=Math.min(1,768/v.videoWidth),dt=new DataTransfer();c.width=v.videoWidth*k;c.height=v.videoHeight*k;
+      for(let i=0;i<8;i++){const done=once(v,'seeked');v.currentTime=v.duration*(i+.5)/8;await done;
+        c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+        dt.items.add(new File([await new Promise(r=>c.toBlob(r,'image/jpeg',.85))],'frame'+i+'.jpg',{type:'image/jpeg'}))}
+      URL.revokeObjectURL(v.src);input.files=dt.files;input.dispatchEvent(new Event('change'));
+      ta.value+='\n[Video '+f.name+', '+Math.round(v.duration)+' s : 8 images dans l\'ordre, sans le son]';
+    }else if(!f.type.startsWith('image/'))ta.value+='\n\nFichier '+f.name+' :\n'+(await f.text()).slice(0,100000);
+    else{const dt=new DataTransfer();dt.items.add(f);input.files=dt.files;input.dispatchEvent(new Event('change'))}
+    ta.dispatchEvent(new Event('input'));
+  }catch(e){alert('Impossible de lire '+f.name+' (codec non pris en charge ?)')}
+}
+const pick=el('input',{type:'file',multiple:true,hidden:true,onchange:e=>{attach([...e.target.files]);e.target.value=''}});
+addEventListener('drop',e=>{const f=[...e.dataTransfer?.files||[]];if(f.some(x=>!x.type.startsWith('image/'))){e.preventDefault();e.stopPropagation();$('drop-overlay').classList.add('hidden');attach(f)}},true);
+$('attach-btn').after(btn('Fichier / Video',()=>pick.click()),btn('Cowork',settings),pick);
+
+let allowAll=false, model='';
+function extras(){
+  return [el('label',{textContent:'Jeton Cowork (auto avec --cowork-shell ; sinon jeton de seppia_shell.py)'}),
+    el('input',{type:'text',value:C.token||'',oninput:e=>{C.token=e.target.value.trim();save()}}),
+    el('label',{},el('input',{type:'checkbox',checked:allowAll,onchange:e=>{allowAll=e.target.checked}}),' All Allow (commandes sans confirmation)'),
+    el('div',{},...inputToggleEls('cw-input'))];
+}
+function scaleFrameCoords(action){
+  const L=window.seppiaLive;
+  if(!L?.inputEnabled||!L.w||!L.h||!L.screen?.w||!L.screen?.h)return action;
+  const sx=L.screen.w/L.w, sy=L.screen.h/L.h;
+  if(Math.abs(sx-1)<0.005&&Math.abs(sy-1)<0.005)return action;
+  const raw=String(action);
+  if(/^\s*seq\b/i.test(raw))return 'seq ' + raw.replace(/^\s*seq\b/i,'').split(';').map(p=>{const t=p.trim();return t?scaleFrameCoords(t):'';}).filter(Boolean).join(' ; ');
+  const m=raw.match(/^\s*(move|click|drag|scroll|path|stroke|circle|ellipse)\b([\s\S]*)$/i);
+  if(!m)return action;
+  const cmd=m[1].toLowerCase(), tok=m[2].trim().split(/\s+/).filter(Boolean), isInt=t=>/^-?\d+$/.test(t);
+  const X=t=>String(Math.round(Number(t)*sx)), Y=t=>String(Math.round(Number(t)*sy)), R=t=>String(Math.round(Number(t)*(sx+sy)/2));
+  if((cmd==='move'||cmd==='click')&&tok.length>=2&&isInt(tok[0])&&isInt(tok[1])){tok[0]=X(tok[0]);tok[1]=Y(tok[1])}
+  else if(cmd==='drag'&&tok.length>=4&&isInt(tok[0])&&isInt(tok[1])&&isInt(tok[2])&&isInt(tok[3])){tok[0]=X(tok[0]);tok[1]=Y(tok[1]);tok[2]=X(tok[2]);tok[3]=Y(tok[3])}
+  else if(cmd==='scroll'&&tok.length>=3&&isInt(tok[1])&&isInt(tok[2])){tok[1]=X(tok[1]);tok[2]=Y(tok[2])}
+  else if((cmd==='path'||cmd==='stroke')&&tok.length>=4){
+    // entiers X1 Y1 X2 Y2 ... [ms] : le dernier est une duree (non mise a l'echelle) si le nombre d'entiers est impair
+    let n=tok.length; while(n>0&&!isInt(tok[n-1]))n--;
+    const end=(n>=5&&(n%2)===1)?n-1:n;
+    for(let i=0;i+1<end;i+=2){tok[i]=X(tok[i]);tok[i+1]=Y(tok[i+1])}
+  }
+  else if(cmd==='circle'&&tok.length>=3&&isInt(tok[0])&&isInt(tok[1])&&isInt(tok[2])){tok[0]=X(tok[0]);tok[1]=Y(tok[1]);tok[2]=R(tok[2])}
+  else if(cmd==='ellipse'&&tok.length>=4&&isInt(tok[0])&&isInt(tok[1])&&isInt(tok[2])&&isInt(tok[3])){tok[0]=X(tok[0]);tok[1]=Y(tok[1]);tok[2]=R(tok[2]);tok[3]=R(tok[3])}
+  return cmd+' '+tok.join(' ');
+}
+async function desktop(action){
+  const S=window.__SEPPIA_COWORK__;
+  if(!S?.shell||!S.token)return 'Desktop input indisponible (serveur sans --cowork-shell)';
+  const raw=String(action||'').trim(), cmd=(raw.split(/\s+/)[0]||'').toLowerCase();
+  const scaled=scaleFrameCoords(raw);
+  const key=localStorage.getItem('seppia.apiKey');
+  let r;
+  try{r=await fetch('/v1/cowork/input',{method:'POST',headers:{'Content-Type':'application/json','X-Cowork-Token':S.token,...(key&&{Authorization:'Bearer '+key})},body:JSON.stringify({action:scaled})});}
+  catch(e){return 'Desktop input injoignable : '+e.message}
+  let j={};try{j=await r.json()}catch(_){}
+  if(r.status===403){const m=j?.error?.message||'';return 'Desktop input refuse : '+(m||'activez Enable input ON dans les parametres de la page')}
+  if(!r.ok&&!j.output)return 'Desktop input error HTTP '+r.status;
+  if(!j.ok)return 'Desktop input : '+(j.output||('HTTP '+r.status));
+  const L=window.seppiaLive, mm=String(j.output||'').trim().match(/^(-?\d+)\s+(-?\d+)$/);
+  if(mm&&cmd==='screen'&&L?.w&&L?.h)return 'real screen '+mm[1]+'x'+mm[2]+' · live frame '+L.w+'x'+L.h+' (pass desktop coordinates in frame pixels; they are scaled automatically)';
+  if(mm&&cmd==='apos'&&L?.w&&L?.h&&L?.screen?.w&&L?.screen?.h)return 'agent virtual cursor '+mm[1]+','+mm[2]+' · frame '+Math.round(Number(mm[1])*L.w/L.screen.w)+','+Math.round(Number(mm[2])*L.h/L.screen.h)+' (red crosshair)';
+  if(mm&&cmd==='pos'&&L?.w&&L?.h&&L?.screen?.w&&L?.screen?.h)return 'user real mouse '+mm[1]+','+mm[2]+' · frame '+Math.round(Number(mm[1])*L.w/L.screen.w)+','+Math.round(Number(mm[2])*L.h/L.screen.h);
+  return j.output||'ok';
+}
+async function shell(command){
+  if(!allowAll&&!confirm('Executer cette commande ?\n\n'+command))return 'Refused by user';
+  const S=window.__SEPPIA_COWORK__, key=localStorage.getItem('seppia.apiKey');
+  if(S?.shell&&S.token){
+    const r=await fetch('/v1/cowork/exec',{method:'POST',headers:{'Content-Type':'application/json','X-Cowork-Token':S.token,...(key&&{Authorization:'Bearer '+key})},body:JSON.stringify({command})});
+    if(r.status===403)return 'Cowork shell refuse (jeton invalide ou requete cross-origin)';
+    if(!r.ok)return 'Cowork shell error '+r.status;
+    const j=await r.json();return 'exit '+j.code+'\n'+j.output;
+  }
+  if(!C.token)return 'Aucun shell : serveur sans --cowork-shell, et aucun jeton de pont local (seppia_shell.py) configure';
+  let r;
+  try{r=await fetch('http://127.0.0.1:8004/',{method:'POST',headers:{'Content-Type':'application/json','X-Token':C.token},body:JSON.stringify({command})});}
+  catch(e){return 'Pont local injoignable sur 127.0.0.1:8004 : lancez seppia_shell.py sur cette machine (et autorisez l\'origine de cette page)'}
+  if(r.status===403)return 'Pont local refuse (jeton ou origine non autorisee)';
+  if(!r.ok)return 'Pont local error '+r.status;
+  const j=await r.json();return 'exit '+j.code+'\n'+j.output;
+}
+async function agent(task,signal){
+  const key=localStorage.getItem('seppia.apiKey');
+  const L=window.seppiaLive;
+  if(L?.on&&L.grab)await L.grab();
+  const messages=[{role:'system',content:'You are a sub-agent. Do only the given task with the tools, then report the result briefly.'},L?.on&&L.frame?{role:'user',content:[{type:'image_url',image_url:{url:L.frame}},{type:'text',text:task+'\n'+(L.note?L.note():'[Live desktop frame '+L.w+'x'+L.h+' - this is the current screen]')}]}:{role:'user',content:task}];
+  for(let i=0;i<8;i++){
+    const r=await fetch('/v1/chat/completions',{method:'POST',signal,headers:{'Content-Type':'application/json',...(key&&{Authorization:'Bearer '+key})},
+      body:JSON.stringify({model,messages,tools:tools().filter(t=>!['spawn_agents','update_plan'].includes(t.function.name)),max_completion_tokens:8000})});
+    if(!r.ok)throw Error('HTTP '+r.status);
+    const m=(await r.json()).choices[0].message;
+    if(!m.tool_calls?.length)return m.content||'';
+    messages.push({role:'assistant',content:m.content||'',tool_calls:m.tool_calls});
+    for(const c of m.tool_calls){let out;try{out=await run(c.function.name,JSON.parse(c.function.arguments||'{}'))}catch(e){out='Error: '+e.message}
+      if(signal.aborted)throw Error('stopped');
+      messages.push({role:'tool',tool_call_id:c.id,content:String(out)})}
+  }
+  return 'Step limit reached';
+}
+async function spawn(tasks){
+  if(typeof tasks==='string')tasks=JSON.parse(tasks);
+  const ac=new AbortController(), list=tasks.slice(0,3), rows=list.map((t,i)=>el('pre',{textContent:(i+1)+'. en cours : '+t}));
+  open('Sous-agents',btn('Stop',()=>ac.abort()),...rows);
+  const res=await Promise.all(list.map(async(t,i)=>{let out;try{out=await agent(t,ac.signal)}catch(e){out='Error: '+e.message}
+    rows[i].textContent=(i+1)+'. '+t+'\n\n'+out;return 'Agent '+(i+1)+': '+out}));
+  return res.join('\n\n')+(tasks.length>3?'\n\nOnly 3 sub-agents max; the rest was not run.':'');
+}
+function desktopNorm(a){
+  // Tolerance : le modele ecrit parfois {"action":"seq","move X Y ; 1 ; ...":""} ou {"action":"seq","steps":"..."}
+  // au lieu de {"action":"seq move X Y ; 1 ; ..."} : on recompose la commande.
+  if(a==null)return '';
+  if(typeof a==='string')return a;
+  if(typeof a!=='object')return String(a);
+  let act=typeof a.action==='string'?a.action.trim():'';
+  const extras=[];
+  for(const k of Object.keys(a)){
+    if(k==='action')continue;
+    const key=k.trim(), v=a[k];
+    if(typeof v==='number'){extras.push(String(v));continue}
+    const val=typeof v==='string'?v.trim():'';
+    if(val)extras.push(['steps','commands','cmd','command','actions','seq'].includes(key.toLowerCase())?val:key+' '+val);
+    else if(key)extras.push(key);
+  }
+  if(!extras.length)return act;
+  const rest=extras.join(' ');
+  if(act==='seq')return 'seq '+rest;
+  if(!act)return rest;
+  return act+' '+rest;
+}
+async function run(name,a){
+  if(name==='run_command')return shell(a.command);
+  if(name==='desktop')return desktop(desktopNorm(a));
+  if(name==='spawn_agents')return spawn(a.tasks);
+  return run0(name,a);
+}
+
+/* prereglages et bornes du menu Parametres */
+const ids=['temp','top-p','top-k','rep-pen','pres-pen','freq-pen','max'];
+const set=(id,v)=>{const i=$('param-'+id);i.value=v;i.dispatchEvent(new Event('input'))};
+const presets={Code:[0.3,0.9,40,1.05,0,0,16000],Chat:[0.7,0.9,40,1.05,0,0,8000],'Créatif':[1,0.95,60,1.1,0.2,0.2,8000]};
+$('params-drawer').append(el('div',{},'Préréglages : ',...Object.entries(presets).map(([n,v])=>btn(n,()=>v.forEach((x,i)=>set(ids[i],x))))));
+$('params-drawer').append(el('div',{style:'margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap'},el('span',{textContent:'Agent desktop :'}),...inputToggleEls('cw-input2')));
+for(const [id,min,max,help] of [['top-p',0,1,'Diversité (0 à 1)'],['min-p',0,1,'Seuil minimal (0 à 1)'],['top-k',0,200,'Nombre de choix'],['rep-pen',1,2,'1 = neutre'],['pres-pen',-2,2,'0 = neutre'],['freq-pen',-2,2,'0 = neutre'],['max',1,64000,'Longueur maximale de la réponse']]){
+  const i=$('param-'+id);i.title=help;i.min=min;i.max=max;
+  i.addEventListener('change',()=>{if(i.value!==''){const v=Math.min(max,Math.max(min,Number(i.value)));if(v!==Number(i.value))set(id,v)}});
+}
+document.title='Seppia Cowork';layout();
+updateInputUI();fetchInputState();
+// Le script boot du serveur (window.__SEPPIA_COWORK__) est injecte juste avant </body>, donc APRES
+// ce bloc : le premier fetchInputState() ne voit pas encore le jeton. On relance au DOMContentLoaded
+// (et a chaque retour de visibilite) pour que Enable input soit toujours a jour, meme si la page
+// a ete chargee en arriere-plan (fenetre cachee par un jeu en plein ecran).
+addEventListener('DOMContentLoaded',()=>{updateInputUI();fetchInputState()});
+addEventListener('visibilitychange',()=>{if(!document.hidden)fetchInputState()});
+setInterval(()=>{if(!document.hidden)fetchInputState()},3000);
 })();
 </script>
 </body>

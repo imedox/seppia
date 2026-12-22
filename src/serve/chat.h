@@ -47,6 +47,8 @@ struct ServerOptions {
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string admin_api_key;
+    bool cowork_shell = false;
+    std::string cowork_token;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     std::string cors_origin = "*";
     bool zdr = false;

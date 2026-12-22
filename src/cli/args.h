@@ -247,6 +247,7 @@ struct ServeFlags {
     std::string banner = "on";
     bool hud = false;
     bool zdr = false;
+    bool cowork_shell = false;
     bool unsafe_admin_no_auth = false;
 };
 

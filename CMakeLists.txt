@@ -398,6 +398,7 @@ seppia_static_library(seppia_serve
   src/serve/history.cpp
   src/serve/telemetry.cpp
   src/serve/trace.cpp
+  src/tools/desktop_input.cpp
 )
 seppia_link(seppia_serve PUBLIC seppia_engine_host seppia_text seppia_image nlohmann_json::nlohmann_json)
 
@@ -922,6 +923,36 @@ if(SEPPIA_ENABLE_CUDA)
     endif()
     seppia_apply_warnings(seppia)
     install(TARGETS seppia RUNTIME DESTINATION bin)
+
+    # Tiny standalone local shell bridge for remote Seppia Cowork users (no Python, no deps).
+    add_executable(seppia-cowork-runner src/tools/cowork_runner.cpp)
+    target_include_directories(seppia-cowork-runner PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    target_link_libraries(seppia-cowork-runner PRIVATE nlohmann_json::nlohmann_json)
+    if(WIN32)
+      target_sources(seppia-cowork-runner PRIVATE src/cli/seppia.manifest)
+      target_link_libraries(seppia-cowork-runner PRIVATE ws2_32 shell32)
+      set_target_properties(seppia-cowork-runner PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    seppia_apply_warnings(seppia-cowork-runner)
+    install(TARGETS seppia-cowork-runner RUNTIME DESTINATION bin)
+
+    # Keyboard/mouse synthesis helper for the Cowork agent (Windows, no deps).
+    if(WIN32)
+      add_executable(seppia-input src/tools/seppia_input.cpp src/tools/desktop_input.cpp src/cli/seppia.manifest)
+      target_include_directories(seppia-input PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      target_link_libraries(seppia-input PRIVATE user32)
+      set_target_properties(seppia-input PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+      seppia_apply_warnings(seppia-input)
+      install(TARGETS seppia-input RUNTIME DESTINATION bin)
+    endif()
   endif()
 endif()
 

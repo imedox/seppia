@@ -27,6 +27,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -45,6 +46,15 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
     {"error", log::Level::error},
     {"off", log::Level::off},
 });
+
+std::string make_cowork_token() {
+    static constexpr char k_hex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string out;
+    out.reserve(40);
+    for (int i = 0; i < 40; ++i) out.push_back(k_hex[rd() & 0xFu]);
+    return out;
+}
 
 std::string resolve_key_source(const ArgParser& ap, std::string_view flag_name,
                                std::string_view file_flag, std::string_view inline_val,
@@ -223,6 +233,11 @@ int serve(int argc, char** argv) {
                !env_listen.empty() && !ap.given("--host") && !ap.given("--port")) {
         std::tie(f.host, f.port) = parse_listen_addr(env_listen);
     }
+    if (f.cowork_shell && !serve::is_loopback_host(f.host)) {
+        std::cerr << "seppia serve: error: --cowork-shell requires a loopback --host (127.0.0.1, "
+                     "::1 or localhost)\n";
+        return 2;
+    }
     if (!ap.given("--cors-origin")) {
         if (const std::string env_cors = env::str("SEPPIA_CORS_ORIGIN"); !env_cors.empty()) {
             f.cors_origin = env_cors;
@@ -348,6 +363,8 @@ int serve(int argc, char** argv) {
         srv_opts.thinking_loop_note = f.thinking_loop_note;
         srv_opts.api_key = api_key;
         srv_opts.admin_api_key = admin_api_key;
+        srv_opts.cowork_shell = f.cowork_shell;
+        srv_opts.cowork_token = f.cowork_shell ? make_cowork_token() : std::string{};
         srv_opts.cache_isolation = base_options.cache_isolation;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
         srv_opts.cors_origin =
@@ -391,6 +408,11 @@ int serve(int argc, char** argv) {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         }
         const std::string url = "http://" + f.host + ":" + std::to_string(server.port());
+        if (f.cowork_shell) {
+            log::info("cowork shell enabled: POST " + url +
+                      "/v1/cowork/exec (token injecte dans l'UI web ; jeton manuel=" +
+                      srv_opts.cowork_token + ")");
+        }
         const bool use_hud = f.hud && os::is_tty_stdout();
         if (show_banner && !use_hud && !lazy_start) print_banner(initial_stats, url, has_colour());
 
