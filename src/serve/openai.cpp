@@ -14,10 +14,13 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 
 namespace seppia::serve {
 namespace {
@@ -35,6 +38,54 @@ int64_t saturate_i64(double v) {
 }
 
 int clamp_int(int64_t v) { return static_cast<int>(std::clamp<int64_t>(v, INT_MIN, INT_MAX)); }
+
+// Cache de decodage des images. Les clients multi-tours (agents) renvoient a chaque requete TOUTES les
+// images de l'historique (memes data URI / base64). Sans cache, le serveur re-decode, re-redimensionne
+// et re-hache chaque image a chaque requete (~10 ms/image -> ~1 s pour 100 images).
+struct CachedImage {
+    int width_px = 0;
+    int height_px = 0;
+    int tokens = 0;
+    std::uint64_t hash = 0;
+    std::shared_ptr<const std::vector<std::uint8_t>> rgb;
+};
+
+class ImageDecodeCache {
+  public:
+    static ImageDecodeCache& instance() {
+        static ImageDecodeCache cache;
+        return cache;
+    }
+    std::shared_ptr<const CachedImage> get(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = map_.find(key);
+        return it == map_.end() ? nullptr : it->second;
+    }
+    void put(const std::string& key, std::shared_ptr<const CachedImage> value) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (map_.find(key) != map_.end()) return;
+        while ((map_.size() >= kMaxEntries || bytes_ >= kMaxBytes) && !order_.empty()) {
+            const auto it = map_.find(order_.front());
+            if (it != map_.end()) {
+                bytes_ -= it->second && it->second->rgb ? it->second->rgb->size() : 0;
+                map_.erase(it);
+            }
+            order_.pop_front();
+        }
+        const std::size_t sz = value && value->rgb ? value->rgb->size() : 0;
+        bytes_ += sz;
+        order_.push_back(key);
+        map_.emplace(key, std::move(value));
+    }
+
+  private:
+    static constexpr std::size_t kMaxEntries = 512;
+    static constexpr std::size_t kMaxBytes = std::size_t(512) * 1024 * 1024;  // 512 Mo de RGB
+    std::mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<const CachedImage>> map_;
+    std::deque<std::string> order_;
+    std::size_t bytes_ = 0;
+};
 
 struct ImagePart {
     std::string where;
@@ -145,14 +196,28 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             "messages");
     }
 
-    std::vector<image::Image> decoded;
+    std::vector<std::shared_ptr<const CachedImage>> decoded;
     decoded.reserve(parts.size());
     int64_t total_image_tokens = 0;
     for (const ImagePart& part : parts) {
+        // cle de cache : source brute (data URI ou base64) ; https:// n'est pas mis en cache
+        const bool cacheable = part.uri == nullptr || parse::starts_with_icase(*part.uri, "data:");
+        std::string key;
+        if (cacheable) {
+            key.reserve((part.uri ? part.uri->size() : part.base64->size()) + 2);
+            key += part.uri ? "u:" : "b:";
+            key += part.uri ? *part.uri : *part.base64;
+            if (auto hit = ImageDecodeCache::instance().get(key)) {
+                decoded.push_back(std::move(hit));
+                total_image_tokens += decoded.back()->tokens;
+                continue;
+            }
+        }
         try {
+            image::Image img;
             if (part.uri) {
                 if (parse::starts_with_icase(*part.uri, "data:")) {
-                    decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
+                    img = image::decode_data_uri(*part.uri, options.limits);
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
                     url::FetchResult fetched;
                     try {
@@ -165,7 +230,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                         throw BadRequest(part.where + ": failed to fetch image URL", "messages");
                     }
                     const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());
-                    decoded.push_back(image::decode(view, options.limits));
+                    img = image::decode(view, options.limits);
                 } else {
                     throw BadRequest(part.where + ": image URL must be a data: URI or https:// URL",
                                      "messages");
@@ -173,12 +238,20 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             } else {
                 const std::string raw = image::decode_base64(*part.base64);
                 const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-                decoded.push_back(image::decode(view, options.limits));
+                img = image::decode(view, options.limits);
             }
+            auto entry = std::make_shared<CachedImage>();
+            entry->width_px = img.width_px;
+            entry->height_px = img.height_px;
+            entry->tokens = img.tokens();
+            entry->hash = img.hash;
+            entry->rgb = std::make_shared<const std::vector<std::uint8_t>>(std::move(img.rgb));
+            if (cacheable) ImageDecodeCache::instance().put(key, entry);
+            total_image_tokens += entry->tokens;
+            decoded.push_back(std::move(entry));
         } catch (const image::Error& e) {
             throw BadRequest(part.where + ": " + e.what(), "messages");
         }
-        total_image_tokens += decoded.back().tokens();
     }
     if (total_image_tokens > options.max_total_tokens) {
         throw BadRequest("the images of the request take " + std::to_string(total_image_tokens) +
@@ -197,16 +270,16 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             expanded.push_back(id);
             continue;
         }
-        image::Image& img = decoded[next++];
+        const CachedImage& img = *decoded[next++];
         if (image_start_id >= 0) expanded.push_back(image_start_id);
         PromptImage entry;
         entry.token_pos = static_cast<int>(expanded.size());
         entry.height_px = img.height_px;
         entry.width_px = img.width_px;
-        const int count = img.tokens();
+        const int count = img.tokens;
         for (int k = 0; k < count; ++k) expanded.push_back(image::token_id(img.hash, k));
         if (image_end_id >= 0) expanded.push_back(image_end_id);
-        entry.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
+        entry.rgb = img.rgb;   // partage (zero-copy) avec le cache d'images
         images.push_back(std::move(entry));
     }
     ids = std::move(expanded);
@@ -735,6 +808,26 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
             (tail_tokens > 0 && static_cast<std::size_t>(tail_tokens) < rendered.ids.size())
                 ? (static_cast<int>(rendered.ids.size()) - tail_tokens)
                 : 0;
+        // Un checkpoint place juste avant le prompt de generation n'est reutilisable au tour
+        // suivant que si la fin du prompt reste identique. Quand le dernier message porte une
+        // image ephemere (frame live Stream Desktop re-jointe a chaque requete), ce checkpoint
+        // ne matche jamais et evince (checkpoint_slots=1) celui place AVANT l'image, qui lui est
+        // le vrai prefixe du tour suivant. On ne l'emet donc pas dans ce cas.
+        bool last_message_has_image = false;
+        if (render_messages->is_array() && !render_messages->empty()) {
+            const Json& last_msg = (*render_messages)[render_messages->size() - 1];
+            if (last_msg.is_object()) {
+                const auto content = last_msg.find("content");
+                if (content != last_msg.end() && content->is_array()) {
+                    for (const Json& part : *content) {
+                        if (is_image_part(part)) {
+                            last_message_has_image = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         int prev_split = 0;
         if (render_messages->is_array() && render_messages->size() >= 2) {
             const int prior_bound =
@@ -742,7 +835,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
             append_prefix_split(static_cast<int>(render_messages->size()) - 2, prev_split,
                                 prior_bound);
         }
-        if (end_split > prev_split && req.checkpoint_split_count < 4) {
+        if (!last_message_has_image && end_split > prev_split &&
+            req.checkpoint_split_count < 4) {
             req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
                 end_split;
         }

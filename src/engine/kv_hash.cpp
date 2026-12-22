@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace seppia {
 namespace {
@@ -158,6 +161,34 @@ std::array<uint64_t, 4> sha256_bytes(std::span<const uint8_t> data) noexcept {
     return h.finish();
 }
 
+namespace {
+
+// Memo des digests d'images : le SHA-256 du buffer RGB (~400 Ko/image, ~7 ms) n'est calcule qu'une
+// fois par buffer. Les buffers d'images viennent du cache de decodage (openai.cpp) et sont reutilises
+// tels quels d'une requete a l'autre ; le weak_ptr garantit qu'un buffer libere puis realloue au meme
+// adresse est re-hache (le weak_ptr expire avec l'ancien objet).
+struct ImageDigestMemoEntry {
+    std::weak_ptr<const std::vector<uint8_t>> rgb;
+    int width_px = 0;
+    int height_px = 0;
+    int rows = 0;
+    int cols = 0;
+    image::GridSpec grid{};
+    std::array<uint64_t, 4> digest{};
+};
+
+std::mutex& image_digest_memo_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const void*, ImageDigestMemoEntry>& image_digest_memo() {
+    static std::unordered_map<const void*, ImageDigestMemoEntry> memo;
+    return memo;
+}
+
+}  // namespace
+
 std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage> images,
                                                      const image::GridSpec& grid) {
     if (grid.tile_px <= 0) {
@@ -175,21 +206,57 @@ std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage
             throw std::invalid_argument("compute_image_digests: RGB buffer size mismatch");
         }
         const image::GridDims d = grid.dims(img.height_px, img.width_px);
-
-        Sha256 h;
-        h.update_u32_le(static_cast<uint32_t>(img.width_px));
-        h.update_u32_le(static_cast<uint32_t>(img.height_px));
-        h.update_u32_le(static_cast<uint32_t>(d.rows));
-        h.update_u32_le(static_cast<uint32_t>(d.cols));
-        h.update_u32_le(static_cast<uint32_t>(grid.tile_px));
-        h.update_u32_le(static_cast<uint32_t>(grid.row_extra_tokens));
-        h.update_u32_le(static_cast<uint32_t>(grid.image_extra_tokens));
-        h.update_u32_le(static_cast<uint32_t>(grid.max_side_px));
-        h.update_u32_le(static_cast<uint32_t>(grid.resize_policy));
-        if (!img.rgb->empty()) {
-            h.update(img.rgb->data(), img.rgb->size());
+        const void* key = static_cast<const void*>(img.rgb.get());
+        std::array<uint64_t, 4> digest{};
+        bool cached = false;
+        {
+            std::lock_guard<std::mutex> lock(image_digest_memo_mu());
+            auto& memo = image_digest_memo();
+            const auto it = memo.find(key);
+            if (it != memo.end()) {
+                const ImageDigestMemoEntry& e = it->second;
+                const auto sp = e.rgb.lock();
+                if (sp && sp.get() == img.rgb.get() && sp->size() == img.rgb->size() &&
+                    e.width_px == img.width_px && e.height_px == img.height_px && e.rows == d.rows &&
+                    e.cols == d.cols && e.grid.tile_px == grid.tile_px &&
+                    e.grid.row_extra_tokens == grid.row_extra_tokens &&
+                    e.grid.image_extra_tokens == grid.image_extra_tokens &&
+                    e.grid.max_side_px == grid.max_side_px &&
+                    e.grid.resize_policy == grid.resize_policy) {
+                    digest = e.digest;
+                    cached = true;
+                }
+            }
         }
-        out.push_back(tier::ImageDigest{img.token_pos, d.tokens, h.finish()});
+        if (!cached) {
+            Sha256 h;
+            h.update_u32_le(static_cast<uint32_t>(img.width_px));
+            h.update_u32_le(static_cast<uint32_t>(img.height_px));
+            h.update_u32_le(static_cast<uint32_t>(d.rows));
+            h.update_u32_le(static_cast<uint32_t>(d.cols));
+            h.update_u32_le(static_cast<uint32_t>(grid.tile_px));
+            h.update_u32_le(static_cast<uint32_t>(grid.row_extra_tokens));
+            h.update_u32_le(static_cast<uint32_t>(grid.image_extra_tokens));
+            h.update_u32_le(static_cast<uint32_t>(grid.max_side_px));
+            h.update_u32_le(static_cast<uint32_t>(grid.resize_policy));
+            if (!img.rgb->empty()) {
+                h.update(img.rgb->data(), img.rgb->size());
+            }
+            digest = h.finish();
+            std::lock_guard<std::mutex> lock(image_digest_memo_mu());
+            auto& memo = image_digest_memo();
+            if (memo.size() > 4096) memo.clear();
+            ImageDigestMemoEntry e;
+            e.rgb = img.rgb;
+            e.width_px = img.width_px;
+            e.height_px = img.height_px;
+            e.rows = d.rows;
+            e.cols = d.cols;
+            e.grid = grid;
+            e.digest = digest;
+            memo[key] = std::move(e);
+        }
+        out.push_back(tier::ImageDigest{img.token_pos, d.tokens, digest});
     }
     return out;
 }
