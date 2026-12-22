@@ -150,7 +150,8 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
     std::vector<float> cls =
         read_vec({"model.visual.backbone.embeddings.class_embedding", "v.class_embd"}, k_h);
     const std::vector<float> cls_pos = read_vec(
-        {"model.visual.backbone.embeddings.cls_position_embedding", "v.cls_position_embd"}, k_h);
+        {"model.visual.backbone.embeddings.cls_position_embedding", "v.cls_position_embd",
+         "v.class_position_embd.weight", "v.class_position_embd"}, k_h);
     for (std::size_t c = 0; c < k_h; ++c) cls[c] += cls_pos[c];
     vh::copy_f32_padded(pro_base, w.prologue.cls, cls, k_h);
     put_vec(pro_base, w.prologue.ln_pre_w,
@@ -173,8 +174,10 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
         put_vec(lb, w.layer.ln1_b, {sp + "ln_1.bias", gp + "ln1.bias"}, k_h);
         put_vec(lb, w.layer.ln2_w, {sp + "ln_2.weight", gp + "ln2.weight"}, k_h);
         put_vec(lb, w.layer.ln2_b, {sp + "ln_2.bias", gp + "ln2.bias"}, k_h);
-        put_vec(lb, w.layer.ls1, {sp + "ls_1.gamma", gp + "ls1.gamma", gp + "ls_1.gamma"}, k_h);
-        put_vec(lb, w.layer.ls2, {sp + "ls_2.gamma", gp + "ls2.gamma", gp + "ls_2.gamma"}, k_h);
+        put_vec(lb, w.layer.ls1,
+                {sp + "ls_1.gamma", gp + "ls1.gamma", gp + "ls_1.gamma", gp + "ls1.weight"}, k_h);
+        put_vec(lb, w.layer.ls2,
+                {sp + "ls_2.gamma", gp + "ls2.gamma", gp + "ls_2.gamma", gp + "ls2.weight"}, k_h);
 
         std::vector<float> bqkv;
         bqkv.reserve(3 * k_h);
@@ -210,7 +213,9 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 
     auto load_epilogue = [&]() {
         std::byte* eb_ptr = base + w.epilogue_off;
-        pack_mat(bundle, {"model.visual.proj_in.weight", "mm.proj_in.weight", "mm.0.weight"},
+        pack_mat(bundle,
+                 {"model.visual.proj_in.weight", "mm.proj_in.weight", "mm.0.weight",
+                  "mm.1.weight"},
                  vk::k_merged, vk::k_merged, w.format, eb_ptr + w.epilogue.proj_in,
                  has_scales ? reinterpret_cast<float*>(eb_ptr + w.epilogue.proj_in_scale)
                             : nullptr);
