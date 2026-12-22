@@ -4,9 +4,9 @@
 // depuis le navigateur de l'utilisateur : les commandes s'executent donc sur SON PC.
 //
 // Utilisation :
-//   seppia-cowork-runner --server http://192.168.1.10:8003   (recommande : configure
+//   seppia-cowork-runner --server http://192.168.1.50:8003   (recommande : configure
 //       l'origine autorisee et ouvre le navigateur avec le jeton deja rempli)
-//   seppia-cowork-runner --origin http://192.168.1.10:8003 [--origin ...]
+//   seppia-cowork-runner --origin http://192.168.1.50:8003 [--origin ...]
 // Options : --port N (defaut 8004), --cwd DOSSIER, --no-open, --help
 
 #include <nlohmann/json.hpp>
