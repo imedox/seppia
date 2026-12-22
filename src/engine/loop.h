@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -47,11 +48,19 @@ struct LoopHostOps {
         restore_pages;
 };
 
+// SEPPIA_IDLE_VMM_RECLAIM_MS : ms d'inactivite avant de liberer la memoire KV (VMM).
+// > 0 : delai (defaut 5000) ; <= 0 : jamais liberer -> le cache KV survit entre les requetes.
+inline int idle_vmm_reclaim_ms_from_env() {
+    const char* e = std::getenv("SEPPIA_IDLE_VMM_RECLAIM_MS");
+    if (e == nullptr || *e == '\0') return 5000;
+    return std::atoi(e);
+}
+
 struct LoopConfig {
     int prefill_chunk_tokens = 2048;
     int min_park_tokens = 256;
     int itl_target_ms = 0;
-    int idle_vmm_reclaim_ms = 5000;
+    int idle_vmm_reclaim_ms = idle_vmm_reclaim_ms_from_env();
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecPolicyConfig spec_policy{};

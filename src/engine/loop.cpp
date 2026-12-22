@@ -298,6 +298,11 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
 }
 
 void Loop::maybe_reclaim_idle_vmm(bool force_now) {
+    if (cfg_.idle_vmm_reclaim_ms <= 0) {
+        // Reclaim desactive (SEPPIA_IDLE_VMM_RECLAIM_MS<=0) : on garde le cache KV chaud.
+        has_idle_since_ = false;
+        return;
+    }
     if (!active_.empty()) {
         has_idle_since_ = false;
         return;
@@ -471,26 +476,22 @@ void Loop::worker_main() noexcept {
     for (;;) {
         bool should_reclaim_now = false;
         std::optional<std::chrono::milliseconds> reclaim_wait;
-        if (!idle_reclaim_blocked_ && store_ != nullptr && active_.empty() &&
+        if (cfg_.idle_vmm_reclaim_ms > 0 && !idle_reclaim_blocked_ && store_ != nullptr &&
+            active_.empty() &&
             kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
             runtime_.elastic_cache_state().is_degraded()) {
-            if (cfg_.idle_vmm_reclaim_ms <= 0) {
+            const auto cur = now();
+            if (!has_idle_since_) {
+                idle_since_ = cur;
+                has_idle_since_ = true;
+            }
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(cur - idle_since_)
+                    .count();
+            if (elapsed_ms >= cfg_.idle_vmm_reclaim_ms) {
                 should_reclaim_now = true;
             } else {
-                const auto cur = now();
-                if (!has_idle_since_) {
-                    idle_since_ = cur;
-                    has_idle_since_ = true;
-                }
-                const auto elapsed_ms =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(cur - idle_since_)
-                        .count();
-                if (elapsed_ms >= cfg_.idle_vmm_reclaim_ms) {
-                    should_reclaim_now = true;
-                } else {
-                    reclaim_wait =
-                        std::chrono::milliseconds(cfg_.idle_vmm_reclaim_ms - elapsed_ms);
-                }
+                reclaim_wait = std::chrono::milliseconds(cfg_.idle_vmm_reclaim_ms - elapsed_ms);
             }
         } else {
             has_idle_since_ = false;
@@ -1028,15 +1029,30 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     while (next_split_idx < active_req.req->checkpoint_split_count) {
         const int raw_split =
             active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
-        const int aligned_split = (raw_split / page_tokens) * page_tokens;
+        int aligned_split = (raw_split / page_tokens) * page_tokens;
         if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
             aligned_split >= active_req.target_prefill_tokens) {
             ++next_split_idx;
             continue;
         }
         if (splits_any_image(aligned_split)) {
-            ++next_split_idx;
-            continue;
+            // Le split tombe dans une image (ex. la frame live en fin de prompt) : au lieu de le
+            // jeter, on le place juste AVANT l'image (aligne sur une page). Le prefixe redevient
+            // reutilisable au tour suivant (checkpoint avant la frame -> seul ~950 tokens a prefill).
+            int before = -1;
+            for (const PromptImage& img : active_req.req->images) {
+                const int end_i = img.token_pos + vision_grid.tokens(img.height_px, img.width_px);
+                if (img.token_pos < aligned_split && aligned_split < end_i) {
+                    before = (img.token_pos / page_tokens) * page_tokens;
+                    break;
+                }
+            }
+            if (before < min_ckpt_tokens || before <= active_req.prefill_pos ||
+                before >= active_req.target_prefill_tokens) {
+                ++next_split_idx;
+                continue;
+            }
+            aligned_split = before;
         }
         if (aligned_split < active_req.prefill_pos + chunk) {
             chunk = aligned_split - active_req.prefill_pos;
